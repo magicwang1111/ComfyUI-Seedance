@@ -15,6 +15,8 @@ import numpy
 import PIL.Image
 import torch
 
+from .image_files import ImageFile, image_input_files, required_image_inputs
+
 from .api import (
     AssetAPIError,
     AssetClient,
@@ -128,7 +130,7 @@ class Seedance25DynamicInputs(dict):
         input_type = self._input_type(key)
         if input_type is None:
             raise KeyError(key)
-        return (input_type,)
+        return (input_type, {"lazy": True}) if input_type == "IMAGE" else (input_type,)
 
     @staticmethod
     def _input_type(key):
@@ -915,14 +917,17 @@ def _tensor_to_pil_image(image):
     if image is None:
         raise ValueError("image is required.")
 
-    if getattr(image, "ndim", None) == 3:
-        image = image.unsqueeze(0)
+    if getattr(image, "ndim", None) == 4:
+        image = image[0]
 
-    np_imgs = numpy.clip(image.cpu().numpy() * 255.0, 0.0, 255.0).astype(numpy.uint8)
-    return PIL.Image.fromarray(np_imgs[0])
+    pixels = numpy.clip(image.cpu().numpy() * 255.0, 0.0, 255.0).astype(numpy.uint8)
+    return PIL.Image.fromarray(pixels)
 
 
 def _upload_image_reference(image):
+    if isinstance(image, ImageFile):
+        with image.upload_path() as path:
+            return file_to_data_url(path, max_size_bytes=IMAGE_DATA_URL_MAX_SIZE_BYTES)
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
         temp_path = handle.name
 
@@ -936,6 +941,11 @@ def _upload_image_reference(image):
 
 
 def _upload_image_for_asset(image):
+    if isinstance(image, ImageFile):
+        with image.upload_path() as path:
+            return upload_file_to_public_url(
+                path, timeout=_create_upload_timeout(), public_upload_config=_create_public_upload_config(),
+            )
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
         temp_path = handle.name
 
@@ -1537,6 +1547,36 @@ def _seedance_25_toggle_enabled(value, field_name):
     return normalized == "开启"
 
 
+def _image_inputs(schema):
+    for name, value in list(schema["optional"].items()):
+        if value[0] == "IMAGE":
+            schema["optional"][name] = ("IMAGE", {"lazy": True})
+    schema["hidden"] = {"dynprompt": "DYNPROMPT", "unique_id": "UNIQUE_ID"}
+    return schema
+
+
+def _resolve_image_input(image, dynprompt, unique_id, name):
+    if image is not None or dynprompt is None:
+        return image
+    files = image_input_files(dynprompt, unique_id, name)
+    if files is not None:
+        # Existing Seedance IMAGE inputs select the first image of a batch.
+        return files[0]
+    if name in dynprompt.get_node(unique_id)["inputs"]:
+        raise ValueError("Reference image changed before upload; run the workflow again.")
+    return None
+
+
+class _ImageInputNode:
+    def check_lazy_status(self, dynprompt=None, unique_id=None, **kwargs):
+        if str(kwargs.get("source_url") or "").strip():
+            return []
+        optional = self.INPUT_TYPES()["optional"]
+        images = {name: value for name, value in kwargs.items()
+                  if name in optional and optional[name][0] == "IMAGE"}
+        return required_image_inputs(dynprompt, unique_id, images)
+
+
 class SeedanceTextNode:
     RETURN_TYPES = ("STRING", "STRING", "STRING")
     RETURN_NAMES = ("url", "video_id", "file_path")
@@ -1579,7 +1619,7 @@ class SeedanceCreateAssetGroupNode:
         )
 
 
-class SeedanceUploadAssetNode:
+class SeedanceUploadAssetNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING", "STRING", "STRING")
     RETURN_NAMES = ("asset_uri", "group_id", "asset_id", "asset_type", "status", "asset_url")
     FUNCTION = "upload"
@@ -1587,7 +1627,7 @@ class SeedanceUploadAssetNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return _upload_asset_inputs()
+        return _image_inputs(_upload_asset_inputs())
 
     def upload(
         self,
@@ -1600,7 +1640,11 @@ class SeedanceUploadAssetNode:
         image=None,
         video=None,
         audio=None,
+        dynprompt=None,
+        unique_id=None,
     ):
+        if not str(source_url or "").strip():
+            image = _resolve_image_input(image, dynprompt, unique_id, "image")
         return _build_asset_upload_result(
             group_id=group_id,
             asset_type=asset_type,
@@ -1614,7 +1658,7 @@ class SeedanceUploadAssetNode:
         )
 
 
-class SeedanceUploadImageAssetNode:
+class SeedanceUploadImageAssetNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING")
     RETURN_NAMES = ("asset_uri", "asset_id", "status", "asset_url")
     FUNCTION = "upload"
@@ -1622,9 +1666,11 @@ class SeedanceUploadImageAssetNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return _upload_image_asset_inputs()
+        return _image_inputs(_upload_image_asset_inputs())
 
-    def upload(self, group_id, source_url="", project_name=DEFAULT_ASSET_PROJECT_NAME, name="", wait_for_active=True, image=None):
+    def upload(self, group_id, source_url="", project_name=DEFAULT_ASSET_PROJECT_NAME, name="", wait_for_active=True, image=None, dynprompt=None, unique_id=None):
+        if not str(source_url or "").strip():
+            image = _resolve_image_input(image, dynprompt, unique_id, "image")
         result = _build_asset_upload_result(
             group_id=group_id,
             asset_type="Image",
@@ -1652,7 +1698,7 @@ class SeedanceGetAssetNode:
         return _build_get_asset_result(asset_id=asset_id, project_name=project_name)
 
 
-class SeedanceFirstFrameNode:
+class SeedanceFirstFrameNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING")
     RETURN_NAMES = ("url", "video_id", "file_path")
     FUNCTION = "generate"
@@ -1661,7 +1707,7 @@ class SeedanceFirstFrameNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return _first_frame_inputs()
+        return _image_inputs(_first_frame_inputs())
 
     def generate(
         self,
@@ -1678,7 +1724,10 @@ class SeedanceFirstFrameNode:
         reference_video_asset_uri="",
         reference_audio=None,
         reference_audio_asset_uri="",
+        dynprompt=None,
+        unique_id=None,
     ):
+        image = _resolve_image_input(image, dynprompt, unique_id, "image")
         return _build_generation_result(
             model,
             prompt,
@@ -1699,7 +1748,7 @@ class SeedanceFirstFrameNode:
         )
 
 
-class SeedanceFirstLastFrameNode:
+class SeedanceFirstLastFrameNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING")
     RETURN_NAMES = ("url", "video_id", "file_path")
     FUNCTION = "generate"
@@ -1708,7 +1757,7 @@ class SeedanceFirstLastFrameNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return _first_last_frame_inputs()
+        return _image_inputs(_first_last_frame_inputs())
 
     def generate(
         self,
@@ -1723,7 +1772,11 @@ class SeedanceFirstLastFrameNode:
         first_image_asset_uri="",
         last_image=None,
         last_image_asset_uri="",
+        dynprompt=None,
+        unique_id=None,
     ):
+        first_image = _resolve_image_input(first_image, dynprompt, unique_id, "first_image")
+        last_image = _resolve_image_input(last_image, dynprompt, unique_id, "last_image")
         return _build_generation_result(
             model,
             prompt,
@@ -1742,7 +1795,7 @@ class SeedanceFirstLastFrameNode:
         )
 
 
-class SeedanceAssetModelNode:
+class SeedanceAssetModelNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING")
     RETURN_NAMES = ("url", "video_id", "file_path")
     FUNCTION = "generate"
@@ -1751,7 +1804,7 @@ class SeedanceAssetModelNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return _asset_model_inputs()
+        return _image_inputs(_asset_model_inputs())
 
     def generate(
         self,
@@ -1771,7 +1824,11 @@ class SeedanceAssetModelNode:
         reference_video_asset_uri="",
         reference_audio=None,
         reference_audio_asset_uri="",
+        dynprompt=None,
+        unique_id=None,
     ):
+        outfit_image = _resolve_image_input(outfit_image, dynprompt, unique_id, "outfit_image")
+        extra_reference_image = _resolve_image_input(extra_reference_image, dynprompt, unique_id, "extra_reference_image")
         return _build_generation_result(
             model,
             prompt,
@@ -1795,7 +1852,7 @@ class SeedanceAssetModelNode:
         )
 
 
-class SeedanceMultimodalNode:
+class SeedanceMultimodalNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING")
     RETURN_NAMES = ("url", "video_id", "file_path")
     FUNCTION = "generate"
@@ -1804,10 +1861,10 @@ class SeedanceMultimodalNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {
+        return _image_inputs({
             "required": _common_generation_inputs(),
             "optional": _multimodal_optional_inputs(),
-        }
+        })
 
     def generate(
         self,
@@ -1848,19 +1905,13 @@ class SeedanceMultimodalNode:
         audio_asset_uri_2="",
         audio_3=None,
         audio_asset_uri_3="",
+        dynprompt=None,
+        unique_id=None,
     ):
         content = _collect_reference_content(
-            [
-                image_1,
-                image_2,
-                image_3,
-                image_4,
-                image_5,
-                image_6,
-                image_7,
-                image_8,
-                image_9,
-            ],
+            [_resolve_image_input(image, dynprompt, unique_id, f"image_{index}")
+             for index, image in enumerate(
+                 [image_1, image_2, image_3, image_4, image_5, image_6, image_7, image_8, image_9], 1)],
             [
                 image_asset_uri_1,
                 image_asset_uri_2,
@@ -1890,7 +1941,7 @@ class SeedanceMultimodalNode:
         )
 
 
-class Seedance25OmniNode:
+class Seedance25OmniNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING")
     RETURN_NAMES = ("url", "video_id", "file_path")
     FUNCTION = "generate"
@@ -1900,7 +1951,7 @@ class Seedance25OmniNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return _seedance_25_omni_inputs()
+        return _image_inputs(_seedance_25_omni_inputs())
 
     def generate(
         self,
@@ -1912,8 +1963,13 @@ class Seedance25OmniNode:
         ratio,
         generate_audio,
         watermark,
+        dynprompt=None,
+        unique_id=None,
         **dynamic_inputs,
     ):
+        for name, value in list(dynamic_inputs.items()):
+            if Seedance25DynamicInputs._input_type(name) == "IMAGE":
+                dynamic_inputs[name] = _resolve_image_input(value, dynprompt, unique_id, name)
         config_data = _load_json_config()
         provider = _resolve_api_provider(config_data)
         if provider != "ark":
@@ -1944,7 +2000,7 @@ class Seedance25OmniNode:
             return _build_video_result(client, task_id, task_info, cost_summary)
 
 
-class SeedanceTrustedPersonAssetNode:
+class SeedanceTrustedPersonAssetNode(_ImageInputNode):
     RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING", "STRING")
     RETURN_NAMES = ("asset_uri", "group_id", "asset_id", "status", "asset_url")
     FUNCTION = "upload"
@@ -1956,7 +2012,7 @@ class SeedanceTrustedPersonAssetNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return _trusted_person_asset_inputs()
+        return _image_inputs(_trusted_person_asset_inputs())
 
     def upload(
         self,
@@ -1967,7 +2023,11 @@ class SeedanceTrustedPersonAssetNode:
         name="",
         wait_for_active=True,
         image=None,
+        dynprompt=None,
+        unique_id=None,
     ):
+        if not str(source_url or "").strip():
+            image = _resolve_image_input(image, dynprompt, unique_id, "image")
         if _resolve_api_provider(_load_json_config()) == "las":
             raise ValueError(
                 "Trusted Person Asset is not supported with api_provider='las'. "

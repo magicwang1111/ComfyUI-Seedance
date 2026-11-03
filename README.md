@@ -46,6 +46,12 @@ It exposes fourteen nodes under the `ComfyUI-Seedance` category:
 - A standalone `Preview Video` node for explicit playback and saving
 - V3 postpaid custom-voice training, status lookup, audition download, and formal `seed-icl-2.0` synthesis
 
+## Image upload memory
+
+Image inputs automatically read original RGB JPEG/PNG files from `LoadImage` without creating full-size IMAGE tensors. Static 8-bit RGBA PNGs are converted to RGB without retaining an alpha tensor. CPU `ImageResizeKJv2` with Lanczos and `stretch`, `resize`, or `total_pixels` is processed from the file with the same size calculation and pixel results; `BatchImagesNode` is supported when all resulting image sizes match. Existing sockets and workflows remain usable.
+
+Other transformations, connected masks, rotated EXIF images, animated images, and unsupported formats use the normal tensor path. A preview or another branch that needs IMAGE data can still cause the source to load. An asset upload with `source_url` skips its connected image branch; reusable `asset://` references avoid uploading the same material again. File paths stay within the current user's input directory.
+
 ## V3 Postpaid Voice Clone
 
 The speech nodes use the new-console speech API key and are independent from Ark/LAS video credentials.

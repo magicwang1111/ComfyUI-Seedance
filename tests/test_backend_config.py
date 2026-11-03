@@ -1702,8 +1702,8 @@ class BackendConfigTests(unittest.TestCase):
         optional = input_types["optional"]
         self.assertEqual(required["generate_audio"], (["开启", "关闭"], {"default": "开启"}))
         self.assertEqual(required["watermark"], ("BOOLEAN", {"default": False}))
-        self.assertEqual(optional["image_01"], ("IMAGE",))
-        self.assertEqual(optional["image_30"], ("IMAGE",))
+        self.assertEqual(optional["image_01"], ("IMAGE", {"lazy": True}))
+        self.assertEqual(optional["image_30"], ("IMAGE", {"lazy": True}))
         self.assertEqual(optional["video_10"], ("VIDEO",))
         self.assertEqual(optional["audio_10"], ("AUDIO",))
         self.assertEqual(optional["asset_01"], ("STRING",))
