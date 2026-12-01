@@ -41,6 +41,7 @@ from .api import (
     RESOLUTION_OPTIONS,
     SEEDANCE_25_DURATION_OPTIONS,
     SEEDANCE_25_MODEL,
+    SEEDANCE_25_MODEL_OPTIONS,
     SEEDANCE_25_RESOLUTION_OPTIONS,
     SEEDANCE_25_TASK_TYPE_OPTIONS,
     VideoAPIError,
@@ -769,7 +770,7 @@ def _multimodal_optional_inputs():
 def _seedance_25_omni_inputs():
     return {
         "required": {
-            "model": ([SEEDANCE_25_MODEL], {"default": SEEDANCE_25_MODEL}),
+            "model": (SEEDANCE_25_MODEL_OPTIONS, {"default": SEEDANCE_25_MODEL}),
             "omni_reference_task_type": (SEEDANCE_25_TASK_TYPE_OPTIONS, {"default": "auto"}),
             "prompt": ("STRING", {"multiline": True, "default": ""}),
             "resolution": (SEEDANCE_25_RESOLUTION_OPTIONS, {"default": "720p"}),

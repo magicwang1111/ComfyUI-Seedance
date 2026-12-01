@@ -885,6 +885,33 @@ class BackendConfigTests(unittest.TestCase):
                 "doubao-seedance-2-5-260628", "Edit it.", "edit", "720p", "5", "adaptive", True, False, video_content
             )
 
+    def test_seedance_25_flash_resolution_and_reference_limits(self):
+        model = "doubao-seedance-2-5-flash-261115"
+        builders = [
+            (video_api.build_image_reference_payload, "jpg", 10),
+            (video_api.build_video_reference_payload, "mp4", 5),
+            (video_api.build_audio_reference_payload, "mp3", 5),
+        ]
+        for builder, extension, limit in builders:
+            content = [builder(f"https://example.com/{index}.{extension}") for index in range(limit + 1)]
+            for resolution in ["480p", "720p"]:
+                with self.subTest(extension=extension, resolution=resolution):
+                    payload = video_api.build_seedance_25_omni_payload(
+                        model, "Reference.", "reference", resolution, "30", "adaptive", True, False, content[:limit]
+                    )
+                    self.assertEqual(payload["model"], model)
+                    self.assertEqual(payload["resolution"], resolution)
+                    self.assertEqual(payload["duration"], 30)
+            with self.assertRaisesRegex(ValueError, f"at most {limit}"):
+                video_api.build_seedance_25_omni_payload(
+                    model, "Reference.", "reference", "720p", "30", "adaptive", True, False, content
+                )
+        for resolution in ["1080p", "4k"]:
+            with self.subTest(resolution=resolution), self.assertRaisesRegex(ValueError, "resolution"):
+                video_api.build_seedance_25_omni_payload(
+                    model, "Reference.", "reference", resolution, "5", "adaptive", True, False, content[:1]
+                )
+
     def test_seedance_25_omni_rejects_4k_and_too_many_images(self):
         images = [video_api.build_image_reference_payload(f"https://example.com/{index}.jpg") for index in range(31)]
         with self.assertRaisesRegex(ValueError, "resolution must be one of"):
@@ -1700,6 +1727,10 @@ class BackendConfigTests(unittest.TestCase):
         input_types = seedance_nodes.Seedance25OmniNode.INPUT_TYPES()
         required = input_types["required"]
         optional = input_types["optional"]
+        self.assertEqual(required["model"], (
+            ["doubao-seedance-2-5-260628", "doubao-seedance-2-5-flash-261115"],
+            {"default": "doubao-seedance-2-5-260628"},
+        ))
         self.assertEqual(required["generate_audio"], (["开启", "关闭"], {"default": "开启"}))
         self.assertEqual(required["watermark"], ("BOOLEAN", {"default": False}))
         self.assertEqual(optional["image_01"], ("IMAGE", {"lazy": True}))

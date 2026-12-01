@@ -10,7 +10,9 @@ MODEL_OPTIONS = [
     "doubao-seedance-2-0-mini-260615",
 ]
 SEEDANCE_25_MODEL = "doubao-seedance-2-5-260628"
-ARK_MODEL_OPTIONS = [*MODEL_OPTIONS, SEEDANCE_25_MODEL]
+SEEDANCE_25_FLASH_MODEL = "doubao-seedance-2-5-flash-261115"
+SEEDANCE_25_MODEL_OPTIONS = [SEEDANCE_25_MODEL, SEEDANCE_25_FLASH_MODEL]
+ARK_MODEL_OPTIONS = [*MODEL_OPTIONS, *SEEDANCE_25_MODEL_OPTIONS]
 LAS_MODEL_OPTIONS = [
     "doubao-seedance-2-0-260128",
     "doubao-seedance-2-0-fast-260128",
@@ -209,8 +211,8 @@ def build_seedance_25_omni_payload(
     content,
 ):
     validated_model = _validate_model_name(model_name)
-    if validated_model != SEEDANCE_25_MODEL:
-        raise ValueError(f"Seedance 2.5 Omni model must be {SEEDANCE_25_MODEL}.")
+    if validated_model not in SEEDANCE_25_MODEL_OPTIONS:
+        raise ValueError(f"Seedance 2.5 Omni model must be one of: {', '.join(SEEDANCE_25_MODEL_OPTIONS)}.")
 
     normalized_task_type = str(task_type).strip().lower()
     if normalized_task_type not in SEEDANCE_25_TASK_TYPE_OPTIONS:
@@ -229,6 +231,8 @@ def build_seedance_25_omni_payload(
         )
 
     normalized_duration = _validate_seedance_25_duration(duration)
+    if validated_model == SEEDANCE_25_FLASH_MODEL and normalized_resolution not in {"480p", "720p"}:
+        raise ValueError("Seedance 2.5 Flash supports only 480p or 720p resolution.")
     normalized_ratio = _validate_ratio(ratio)
 
     if not isinstance(content, list) or not content:
@@ -249,6 +253,8 @@ def build_seedance_25_omni_payload(
         counts[content_type] += 1
 
     limits = {"image_url": 30, "video_url": 10, "audio_url": 10}
+    if validated_model == SEEDANCE_25_FLASH_MODEL:
+        limits = {"image_url": 10, "video_url": 5, "audio_url": 5}
     for content_type, limit in limits.items():
         if counts[content_type] > limit:
             raise ValueError(f"Seedance 2.5 Omni supports at most {limit} {content_type} references.")

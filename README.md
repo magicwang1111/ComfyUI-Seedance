@@ -517,11 +517,13 @@ Inputs:
 
 ### Seedance 2.5 Omni-to-Video
 
-Ark-only node fixed to `doubao-seedance-2-5-260628` and `output_format=mp4`. It supports only Seedance 2.5 omni-reference generation; use the existing dedicated nodes for text, first-frame, and first/last-frame generation.
+Ark-only node with a model dropdown for `doubao-seedance-2-5-260628` and `doubao-seedance-2-5-flash-261115`, using `output_format=mp4`. It supports only Seedance 2.5 omni-reference generation; use the existing dedicated nodes for text, first-frame, and first/last-frame generation.
+
+Flash supports 480p/720p and up to 10 image, 5 video, and 5 audio references. Resolution choices and available reference sockets follow the selected model; the backend also validates these limits. Existing connections are preserved when switching models, so disconnect excess references before running. Flash cost estimates remain unavailable until its token rates are configured.
 
 Inputs:
 
-- `model` (fixed Seedance 2.5 model list)
+- `model` (Seedance 2.5 / Seedance 2.5 Flash)
 - `omni_reference_task_type`: `auto`, `reference`, `edit`, or `extend`
 - `prompt` (optional)
 - `resolution`: `480p`, `720p`, or `1080p`
