@@ -639,6 +639,15 @@ def _hook_call(hook, name, *args, **kwargs):
     return method(*args, **kwargs)
 
 
+def _print_video_cost(model, task_id, cost_summary):
+    message = f"[{NODE_PREFIX}] succeeded {model} task_id={task_id} | {cost_summary}"
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        # Windows GBK consoles cannot print the yuan sign after a paid call.
+        print(message.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 def _handed_result(handed):
     """Turn the hook's answer into this node's return value."""
     if handed.get("state") == "waiting":
@@ -651,7 +660,7 @@ def _handed_result(handed):
     cost_summary = _build_cost_summary(
         model, task_info, bool(context.get("has_video_input")), provider, resolution=context.get("resolution"),
     )
-    print(f"[{NODE_PREFIX}] succeeded {model} task_id={task_id} | {cost_summary}")
+    _print_video_cost(model, task_id, cost_summary)
     return {
         "ui": {"seedance_cost": [cost_summary]},
         "result": (handed["video_url"], task_id, ""),
@@ -811,7 +820,7 @@ def _build_generation_result(
             provider,
             resolution=payload.get("resolution"),
         )
-        print(f"[{NODE_PREFIX}] succeeded {model} task_id={task_id} | {cost_summary}")
+        _print_video_cost(model, task_id, cost_summary)
         return _build_video_result(client, task_id, task_info, cost_summary)
 
 
@@ -1426,18 +1435,27 @@ def _resolve_asset_source_url(asset_type, source_url, image=None, video=None, au
     raise ValueError(f"Unsupported asset_type: {normalized_type}")
 
 
+def _create_asset_once(kind, project, create):
+    hook = getattr(_workflow_hook(), "create_asset_once", None)
+    return create() if hook is None else hook(kind, project, create)
+
+
 def _build_asset_group_result(name, description, project_name, group_type):
     project_name = str(project_name or "").strip() or _create_asset_project_name()
     normalized_group_type = str(group_type or DEFAULT_ASSET_GROUP_TYPE).strip() or DEFAULT_ASSET_GROUP_TYPE
 
     with _asset_client() as client:
-        try:
-            group_info = client.create_asset_group(
+        def create():
+            group = client.create_asset_group(
                 name=name,
                 description=description,
                 group_type=normalized_group_type,
                 project_name=project_name,
             )
+            return {"Id": group.get("Id")}
+
+        try:
+            group_info = _create_asset_once("group", project_name, create)
         except AssetAPIError as exc:
             _raise_with_asset_api_guidance(exc)
 
@@ -1451,23 +1469,24 @@ def _build_asset_group_result(name, description, project_name, group_type):
 def _build_asset_upload_result(group_id, asset_type, source_url, project_name, name, wait_for_active, image=None, video=None, audio=None):
     project_name = str(project_name or "").strip() or _create_asset_project_name()
     normalized_asset_type = str(asset_type or "Image").strip() or "Image"
-    source_url = _resolve_asset_source_url(
-        normalized_asset_type,
-        source_url,
-        image=image,
-        video=video,
-        audio=audio,
-    )
-
     with _asset_client() as client:
-        try:
-            created_asset = client.create_asset(
+        def create():
+            url = _resolve_asset_source_url(
+                normalized_asset_type, source_url, image=image, video=video, audio=audio,
+            )
+            asset = client.create_asset(
                 group_id=group_id,
-                source_url=source_url,
+                source_url=url,
                 asset_type=normalized_asset_type,
                 project_name=project_name,
                 name=name,
             )
+            if wait_for_active:
+                return {"Id": asset.get("Id")}
+            return {key: asset.get(key) for key in ("Id", "Status", "URL")}
+
+        try:
+            created_asset = _create_asset_once("upload", project_name, create)
             asset_id = str(created_asset.get("Id") or "").strip()
             if not asset_id:
                 raise ValueError("CreateAsset succeeded but did not return Id.")
@@ -2092,7 +2111,7 @@ class Seedance25OmniNode(_ImageInputNode):
                 provider,
                 resolution=payload["resolution"],
             )
-            print(f"[{NODE_PREFIX}] succeeded {model} task_id={task_id} | {cost_summary}")
+            _print_video_cost(model, task_id, cost_summary)
             return _build_video_result(client, task_id, task_info, cost_summary)
 
 

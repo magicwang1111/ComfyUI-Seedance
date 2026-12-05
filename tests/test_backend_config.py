@@ -1220,6 +1220,14 @@ class BackendConfigTests(unittest.TestCase):
             )
         )
 
+    def test_video_cost_does_not_fail_delivery_on_gbk_stdout(self):
+        output = io.BytesIO()
+        with io.TextIOWrapper(output, encoding="gbk", write_through=True) as stream:
+            with mock.patch("sys.stdout", stream):
+                seedance_nodes._print_video_cost("model", "video-123", "¥4.03")
+            self.assertIn(b"video-123", output.getvalue())
+            self.assertIn(b"4.03", output.getvalue())
+
     def test_text_node_returns_remote_preview_url(self):
         fake_client = FakeVideoClient(
             [
