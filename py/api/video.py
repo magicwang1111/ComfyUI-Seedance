@@ -330,20 +330,26 @@ def describe_task_error(task_info):
     return f"Video generation ended with status={status}."
 
 
+def poll_video_completion(client, task_id):
+    task_info = fetch_video_status(client, task_id)
+    status = str(task_info.get("status", "")).strip().lower()
+
+    if status == COMPLETED_VIDEO_STATUS:
+        return task_info
+
+    if status in FAILURE_VIDEO_STATUSES:
+        raise RuntimeError(describe_task_error(task_info))
+
+    if status not in ACTIVE_VIDEO_STATUSES:
+        raise RuntimeError(f"Unexpected video task status: {status or 'unknown'}.")
+    return None
+
+
 def wait_for_video_completion(client, task_id):
     while True:
-        task_info = fetch_video_status(client, task_id)
-        status = str(task_info.get("status", "")).strip().lower()
-
-        if status == COMPLETED_VIDEO_STATUS:
+        task_info = poll_video_completion(client, task_id)
+        if task_info is not None:
             return task_info
-
-        if status in FAILURE_VIDEO_STATUSES:
-            raise RuntimeError(describe_task_error(task_info))
-
-        if status not in ACTIVE_VIDEO_STATUSES:
-            raise RuntimeError(f"Unexpected video task status: {status or 'unknown'}.")
-
         time.sleep(client.poll_interval)
 
 

@@ -148,7 +148,7 @@ class FakeAssetClient:
             "ProjectName": project_name,
         }
 
-    def wait_for_asset_active(self, asset_id, project_name="default"):
+    def wait_for_asset_active(self, asset_id, project_name="default", *, newly_created=False):
         return {
             "Id": asset_id,
             "ProjectName": project_name,
@@ -739,6 +739,97 @@ class BackendConfigTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_upload_asset_retries_initial_not_found_without_recreating(self):
+        for client_type, credentials in ((asset_api.AssetClient, ("ak", "sk")), (asset_api.LASAssetClient, ("key",))):
+            with self.subTest(client=client_type.__name__):
+                seen_requests = []
+                responses = iter([
+                    httpx.Response(200, json={"Result": {"Id": "asset-123"}}),
+                    httpx.Response(404, json={"ResponseMetadata": {"Error": {"Code": "NotFound.asset_id"}}}),
+                    httpx.Response(404, json={"ResponseMetadata": {"Error": {"Code": "NotFound.asset_id"}}}),
+                    httpx.Response(200, json={"Result": {"Status": "Processing"}}),
+                    httpx.Response(200, json={"Result": {"Status": "Active", "URL": "https://example.com/asset.png"}}),
+                ])
+
+                def handler(request):
+                    seen_requests.append(request)
+                    return next(responses)
+
+                client = client_type(*credentials, transport=httpx.MockTransport(handler))
+                self.addCleanup(client.close)
+
+                @contextmanager
+                def fake_asset_client():
+                    yield client
+
+                with mock.patch.object(seedance_nodes, "_asset_client", fake_asset_client):
+                    with mock.patch.object(asset_api.time, "monotonic", return_value=10.0):
+                        with mock.patch.object(asset_api.time, "sleep") as sleep:
+                            result = seedance_nodes.SeedanceUploadAssetNode().upload(
+                                group_id="group-123", asset_type="Image", source_url="https://example.com/source.png",
+                                project_name="ailookora", name="", wait_for_active=True,
+                            )
+
+                self.assertEqual(result["result"][0], "asset://asset-123")
+                self.assertEqual(result["result"][4], "Active")
+                actions = [request.url.params.get("Action") or request.url.path.rsplit("/", 1)[-1] for request in seen_requests]
+                self.assertEqual(actions, ["CreateAsset", "GetAsset", "GetAsset", "GetAsset", "GetAsset"])
+                for request in seen_requests[1:]:
+                    self.assertEqual(json.loads(request.content), {"Id": "asset-123", "ProjectName": "ailookora"})
+                self.assertEqual(sleep.call_args_list, [mock.call(5.0)] * 3)
+
+    def test_asset_not_found_grace_is_bounded(self):
+        for client_type, credentials in ((asset_api.AssetClient, ("ak", "sk")), (asset_api.LASAssetClient, ("key",))):
+            for wait_timeout, expected_wait in ((900, 30), (2, 2)):
+                with self.subTest(client=client_type.__name__, wait_timeout=wait_timeout):
+                    elapsed = [0.0]
+                    sleeps = []
+
+                    def sleep(seconds):
+                        sleeps.append(seconds)
+                        elapsed[0] += seconds
+
+                    error = asset_api.AssetAPIError(
+                        "asset missing", status_code=404, action="GetAsset",
+                        response={"ResponseMetadata": {"Error": {"Code": "NotFound.asset_id"}}},
+                    )
+                    client = client_type(*credentials, wait_timeout=wait_timeout, transport=httpx.MockTransport(lambda request: None))
+                    self.addCleanup(client.close)
+                    with mock.patch.object(client, "get_asset", side_effect=error):
+                        with mock.patch.object(asset_api.time, "monotonic", side_effect=lambda: elapsed[0]):
+                            with mock.patch.object(asset_api.time, "sleep", side_effect=sleep):
+                                with self.assertRaises(asset_api.AssetAPIError) as raised:
+                                    client.wait_for_asset_active("asset-123", newly_created=True)
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(sum(sleeps), expected_wait)
+
+    def test_asset_grace_does_not_hide_other_errors_or_later_disappearance(self):
+        for client_type, credentials in ((asset_api.AssetClient, ("ak", "sk")), (asset_api.LASAssetClient, ("key",))):
+            cases = [
+                (404, "NotFound.asset_id", False, False),
+                (404, "NotFound.asset_id", True, True),
+                (404, "NotFound.project", True, False),
+                (403, "NotFound.asset_id", True, False),
+                (500, "InternalError", True, False),
+                (404, None, True, False),
+            ]
+            for status, code, newly_created, previously_visible in cases:
+                with self.subTest(client=client_type.__name__, status=status, code=code, newly_created=newly_created, previously_visible=previously_visible):
+                    error = asset_api.AssetAPIError(
+                        "asset query failed", status_code=status, action="GetAsset",
+                        response={"ResponseMetadata": {"Error": {"Code": code}}} if code else "Not Found",
+                    )
+                    client = client_type(*credentials, transport=httpx.MockTransport(lambda request: None))
+                    self.addCleanup(client.close)
+                    responses = [{"Status": "Processing"}, error] if previously_visible else [error]
+                    with mock.patch.object(client, "get_asset", side_effect=responses) as get_asset:
+                        with mock.patch.object(asset_api.time, "sleep") as sleep:
+                            with self.assertRaises(asset_api.AssetAPIError) as raised:
+                                client.wait_for_asset_active("asset-123", newly_created=newly_created)
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(get_asset.call_count, len(responses))
+                    self.assertEqual(sleep.call_count, int(previously_visible))
+
     def test_asset_failure_message_explains_face_mismatch(self):
         message = asset_api.describe_asset_failure(
             "asset-20260625190628-sz626",
@@ -1031,6 +1122,31 @@ class BackendConfigTests(unittest.TestCase):
                 self.assertEqual(wav_file.getnframes(), 3)
         finally:
             temp_path.unlink(missing_ok=True)
+
+    def test_single_poll(self):
+        client = FakeVideoClient([{"status": "running"}, {"status": "succeeded"}, {"status": "expired"}])
+        with mock.patch.object(video_api.time, "sleep", side_effect=AssertionError):
+            self.assertIsNone(video_api.poll_video_completion(client, "a/b"))
+            self.assertEqual(video_api.poll_video_completion(client, "a/b"), {"status": "succeeded"})
+            with self.assertRaisesRegex(RuntimeError, "expired"):
+                video_api.poll_video_completion(client, "a/b")
+        self.assertEqual([call[:2] for call in client.calls], [("GET", "/contents/generations/tasks/a%2Fb")] * 3)
+
+    def test_preview_collision(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            seedance_nodes.folder_paths, "get_save_image_path", return_value=(folder, "clip", 1, "", None)
+        ), mock.patch.object(seedance_nodes, "_runtime_client") as runtime:
+            original = Path(folder, "clip_00001_.mp4")
+            original.write_bytes(b"first")
+            client = runtime.return_value.__enter__.return_value
+            client.download_to_file.side_effect = lambda url, path: Path(path).write_bytes(b"second")
+            result = seedance_nodes.PreviewVideoNode().run("url", "clip", True)
+            self.assertEqual(original.read_bytes(), b"first")
+            self.assertEqual(Path(result["result"][0]).read_bytes(), b"second")
+            client.download_to_file.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                seedance_nodes.PreviewVideoNode().run("url", "clip", True)
+            self.assertEqual(len(list(Path(folder).iterdir())), 2)
 
     def test_wait_for_video_completion_polls_until_completed(self):
         client = FakeVideoClient(

@@ -101,6 +101,7 @@ The generation nodes mirror the official Seedance image/video input modes instea
 - `Multimodal-to-Video` requires at least one reference input and rejects audio-only requests.
 - `Asset Model-to-Video` requires `model_asset_uri` in `asset://asset-...` format and also requires either `outfit_image` or `outfit_asset_uri`.
 - `CreateAsset` is asynchronous. When `wait_for_active=true`, upload nodes poll `GetAsset` until the asset reaches `Active`.
+- Before the first successful lookup, upload nodes retry HTTP 404 `NotFound.asset_id` for up to 30 seconds (within the total wait timeout), using the same asset ID and configured poll interval (5 seconds by default). Other errors fail immediately.
 - The `Upload Asset` node supports `Image`, `Video`, and `Audio`.
 - When a local slot and its corresponding asset URI slot are both filled, the node raises an explicit conflict error instead of guessing.
 - Seedance control fields are sent as top-level task API fields, and text prompts are sent as `{"type": "text"}` items in `content`.

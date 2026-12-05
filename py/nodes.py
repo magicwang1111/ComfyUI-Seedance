@@ -682,12 +682,23 @@ def _build_preview_result(video_url, filename_prefix, save_output):
     filename_prefix = str(filename_prefix or "").strip() or DEFAULT_FILENAME_PREFIX
     output_dir = folder_paths.get_output_directory()
     full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, output_dir)
-    saved_name = f"{filename}_{counter:05}_.mp4"
-    file_path = os.path.join(full_output_folder, saved_name)
-    local_preview_url = _build_local_media_view_url(saved_name, subfolder, "output")
+    while True:
+        saved_name = f"{filename}_{counter:05}_.mp4"
+        file_path = os.path.join(full_output_folder, saved_name)
+        try:
+            Path(file_path).touch(exist_ok=False)
+            break
+        except FileExistsError:
+            counter += 1
 
-    with _runtime_client() as client:
-        client.download_to_file(video_url, file_path)
+    try:
+        with _runtime_client() as client:
+            client.download_to_file(video_url, file_path)
+    except Exception:
+        Path(file_path).unlink(missing_ok=True)
+        raise
+
+    local_preview_url = _build_local_media_view_url(saved_name, subfolder, "output")
 
     return {
         "ui": {
@@ -1395,7 +1406,7 @@ def _build_asset_upload_result(group_id, asset_type, source_url, project_name, n
                 raise ValueError("CreateAsset succeeded but did not return Id.")
 
             if wait_for_active:
-                asset_info = client.wait_for_asset_active(asset_id, project_name=project_name)
+                asset_info = client.wait_for_asset_active(asset_id, project_name=project_name, newly_created=True)
                 status = str(asset_info.get("Status") or "Active").strip()
                 asset_url = str(asset_info.get("URL") or "").strip()
             else:

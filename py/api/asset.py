@@ -16,6 +16,7 @@ DEFAULT_ASSET_VERSION = "2024-01-01"
 DEFAULT_ASSET_POLL_INTERVAL = 5.0
 DEFAULT_ASSET_TIMEOUT = 60
 DEFAULT_ASSET_WAIT_TIMEOUT = 900
+ASSET_CREATION_GRACE_PERIOD = 30.0
 ACTIVE_ASSET_STATUS = "active"
 PROCESSING_ASSET_STATUSES = {"processing", "pending", "queued"}
 FAILED_ASSET_STATUSES = {"failed", "error", "rejected"}
@@ -28,6 +29,28 @@ class AssetAPIError(RuntimeError):
         self.status_code = status_code
         self.action = action
         self.response = response
+
+
+def _get_newly_created_asset(client, asset_id, project_name, deadline):
+    # CreateAsset may return before the asset is visible to GetAsset.
+    deadline = min(deadline, time.monotonic() + ASSET_CREATION_GRACE_PERIOD)
+    while True:
+        try:
+            return client.get_asset(asset_id, project_name=project_name)
+        except AssetAPIError as exc:
+            metadata = exc.response.get("ResponseMetadata") if isinstance(exc.response, dict) else None
+            error = metadata.get("Error") if isinstance(metadata, dict) else None
+            if (
+                exc.status_code != 404
+                or exc.action != "GetAsset"
+                or not isinstance(error, dict)
+                or error.get("Code") != "NotFound.asset_id"
+            ):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(client.poll_interval, remaining))
 
 
 def _clean_required_string(value, field_name):
@@ -257,11 +280,15 @@ class AssetClient:
             },
         )
 
-    def wait_for_asset_active(self, asset_id, project_name="default"):
+    def wait_for_asset_active(self, asset_id, project_name="default", *, newly_created=False):
         deadline = time.monotonic() + self.wait_timeout
 
         while True:
-            asset_info = self.get_asset(asset_id, project_name=project_name)
+            if newly_created:
+                asset_info = _get_newly_created_asset(self, asset_id, project_name, deadline)
+                newly_created = False
+            else:
+                asset_info = self.get_asset(asset_id, project_name=project_name)
             status = str(asset_info.get("Status", "")).strip()
             normalized_status = status.lower()
 
@@ -374,10 +401,14 @@ class LASAssetClient:
             {"Id": _clean_required_string(asset_id, "asset_id"), "ProjectName": _clean_required_string(project_name or "default", "project_name")},
         )
 
-    def wait_for_asset_active(self, asset_id, project_name="default"):
+    def wait_for_asset_active(self, asset_id, project_name="default", *, newly_created=False):
         deadline = time.monotonic() + self.wait_timeout
         while True:
-            asset_info = self.get_asset(asset_id, project_name=project_name)
+            if newly_created:
+                asset_info = _get_newly_created_asset(self, asset_id, project_name, deadline)
+                newly_created = False
+            else:
+                asset_info = self.get_asset(asset_id, project_name=project_name)
             status = str(asset_info.get("Status", "")).strip()
             normalized_status = status.lower()
             if normalized_status == ACTIVE_ASSET_STATUS:
