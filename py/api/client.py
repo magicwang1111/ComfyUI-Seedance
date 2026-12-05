@@ -97,7 +97,7 @@ class Client:
 
         return response.json()
 
-    def download_to_file(self, path, file_path):
+    def download_to_file(self, path, file_path, on_chunk=None):
         try:
             # Result URLs point at third-party storage. Do not forward the Ark
             # Bearer token: it can override or invalidate a signed download URL.
@@ -108,6 +108,8 @@ class Client:
 
                 with open(file_path, "wb") as handle:
                     for chunk in response.iter_bytes():
+                        if on_chunk is not None:
+                            on_chunk(len(chunk))
                         handle.write(chunk)
         except httpx.TimeoutException as exc:
             raise TimeoutError(f"Video download timed out after {self.timeout}s while waiting for GET {path}.") from exc

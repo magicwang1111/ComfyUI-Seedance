@@ -612,6 +612,52 @@ def _build_local_media_view_url(filename, subfolder, folder_type):
     return "/api/view?" + "&".join(query)
 
 
+def _workflow_hook():
+    """Account Manager's submit/collect hook, when the queue owner installed it.
+
+    None keeps this plugin's original synchronous behaviour, which is what
+    happens on a stock ComfyUI or with the feature switched off.
+    """
+    try:
+        from server import PromptServer
+    except ImportError:
+        return None
+    instance = getattr(PromptServer, "instance", None)
+    return getattr(instance, "account_manager_seedance_workflow", None)
+
+
+def _hook_call(hook, name, *args, **kwargs):
+    """Ask the hook one question; None means it does not take this call.
+
+    Only a hook that lacks the method is treated as "not managed". Exceptions
+    raised inside the hook propagate: once Account Manager has started handling
+    a call, falling back to the synchronous path could pay twice.
+    """
+    method = getattr(hook, name, None)
+    if method is None:
+        return None
+    return method(*args, **kwargs)
+
+
+def _handed_result(handed):
+    """Turn the hook's answer into this node's return value."""
+    if handed.get("state") == "waiting":
+        return {"ui": {}, "result": tuple(handed["outputs"])}
+    context = handed.get("context") or {}
+    model = context.get("model") or ""
+    provider = context.get("provider") or "ark"
+    task_id = handed["task_id"]
+    task_info = handed.get("task_info") or {}
+    cost_summary = _build_cost_summary(
+        model, task_info, bool(context.get("has_video_input")), provider, resolution=context.get("resolution"),
+    )
+    print(f"[{NODE_PREFIX}] succeeded {model} task_id={task_id} | {cost_summary}")
+    return {
+        "ui": {"seedance_cost": [cost_summary]},
+        "result": (handed["video_url"], task_id, ""),
+    }
+
+
 def _submit_and_wait(client, model_name, payload, provider):
     try:
         submission = submit_video_generation(client, model_name, payload, provider=provider)
@@ -691,15 +737,36 @@ def _build_preview_result(video_url, filename_prefix, save_output):
         except FileExistsError:
             counter += 1
 
+    # Write to a side file and publish it with one rename, so a killed or
+    # failed download never leaves a truncated video under the final name.
+    partial_path = file_path + ".part"
+    hook = _workflow_hook()
+    accounted = 0
+
+    def on_chunk(size):
+        nonlocal accounted
+        if hook is not None:
+            # Raises when the disk budget is exhausted, which fails the
+            # download; the paid result stays in the cloud call ledger.
+            _hook_call(hook, "before_download", size)
+            _hook_call(hook, "downloaded", size)
+            accounted += size
+
     try:
         with _runtime_client() as client:
-            client.download_to_file(video_url, file_path)
-    except Exception:
+            if hook is None:
+                client.download_to_file(video_url, partial_path)
+            else:
+                client.download_to_file(video_url, partial_path, on_chunk=on_chunk)
+        os.replace(partial_path, file_path)
+    except BaseException:
+        Path(partial_path).unlink(missing_ok=True)
         Path(file_path).unlink(missing_ok=True)
+        if hook is not None and accounted:
+            _hook_call(hook, "downloaded", -accounted)
         raise
 
     local_preview_url = _build_local_media_view_url(saved_name, subfolder, "output")
-
     return {
         "ui": {
             "images": [_saved_result(saved_name, subfolder, "output")],
@@ -1979,14 +2046,22 @@ class Seedance25OmniNode(_ImageInputNode):
         unique_id=None,
         **dynamic_inputs,
     ):
-        for name, value in list(dynamic_inputs.items()):
-            if Seedance25DynamicInputs._input_type(name) == "IMAGE":
-                dynamic_inputs[name] = _resolve_image_input(value, dynprompt, unique_id, name)
         config_data = _load_json_config()
         provider = _resolve_api_provider(config_data)
         if provider != "ark":
             raise ValueError("Seedance 2.5 Omni is only supported when api_provider='ark'.")
 
+        # Account Manager may own this call: answer before reading or
+        # uploading any reference, so a resumed prompt never repeats them.
+        hook = _workflow_hook()
+        if hook is not None:
+            replayed = _hook_call(hook, "replay")
+            if replayed is not None:
+                return _handed_result(replayed)
+
+        for name, value in list(dynamic_inputs.items()):
+            if Seedance25DynamicInputs._input_type(name) == "IMAGE":
+                dynamic_inputs[name] = _resolve_image_input(value, dynprompt, unique_id, name)
         content = _collect_seedance_25_reference_content(dynamic_inputs)
         payload = build_seedance_25_omni_payload(
             model,
@@ -1999,6 +2074,15 @@ class Seedance25OmniNode(_ImageInputNode):
             bool(watermark),
             content,
         )
+        if hook is not None:
+            handed = _hook_call(hook, "submit", model, payload, provider, context={
+                "model": model,
+                "provider": provider,
+                "has_video_input": _payload_has_video_input(payload),
+                "resolution": payload["resolution"],
+            })
+            if handed is not None:
+                return _handed_result(handed)
         with _runtime_client() as client:
             task_id, task_info = _submit_and_wait(client, model, payload, provider)
             cost_summary = _build_cost_summary(
