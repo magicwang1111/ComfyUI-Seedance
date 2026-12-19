@@ -4,6 +4,7 @@ from .nodes import (
     Seedance25OmniNode,
     SeedanceAssetModelNode,
     SeedanceCreateAssetGroupNode,
+    SeedanceDraftToVideoNode,
     SeedanceFirstFrameNode,
     SeedanceFirstLastFrameNode,
     SeedanceGetAssetNode,
@@ -34,6 +35,7 @@ NODE_CLASS_MAPPINGS = {
     _node_name("Upload Image Asset"): SeedanceUploadImageAssetNode,
     _node_name("Multimodal-to-Video"): SeedanceMultimodalNode,
     _node_name("2.5 Omni-to-Video"): Seedance25OmniNode,
+    _node_name("Draft-to-Video"): SeedanceDraftToVideoNode,
     _node_name("Preview Video"): PreviewVideoNode,
     _node_name("Voice Clone V3 Train"): VoiceCloneV3TrainNode,
     _node_name("Voice Clone V3 Query"): VoiceCloneV3QueryNode,
@@ -41,3 +43,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {key: key for key in NODE_CLASS_MAPPINGS}
+# Saved graphs and Account Manager use the original class type.
+NODE_DISPLAY_NAME_MAPPINGS[_node_name("2.5 Omni-to-Video")] = _node_name("Omni-to-Video")

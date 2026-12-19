@@ -1,7 +1,15 @@
 import { app } from "../../../scripts/app.js";
 
-const NODE_NAME = "ComfyUI-Seedance 2.5 Omni-to-Video";
+const OMNI_NODE = "ComfyUI-Seedance 2.5 Omni-to-Video";
+const TEXT_NODE = "ComfyUI-Seedance Text-to-Video";
+const FRAME_NODES = new Set([
+    "ComfyUI-Seedance First-Frame-to-Video",
+    "ComfyUI-Seedance First-Last-Frame-to-Video",
+]);
+const STANDARD_25 = "doubao-seedance-2-5-260628";
+const STANDARD_26 = "doubao-seedance-2-6-261215";
 const FLASH_MODEL = "doubao-seedance-2-5-flash-261115";
+const SHORT_DURATIONS = Array.from({ length: 12 }, (_, i) => String(i + 4));
 const FLASH_LIMITS = { image: 10, video: 5, audio: 5, asset: 20 };
 const MEDIA_INPUTS = {
     image: { type: "IMAGE", limit: 30 },
@@ -14,21 +22,56 @@ function dynamicInputName(mediaType, index) {
     return `${mediaType}_${String(index).padStart(2, "0")}`;
 }
 
-function stabilizeMediaInputs(node) {
+function setChoices(widget, choices, fallback) {
+    if (!widget) {
+        return;
+    }
+    widget.options.values = choices;
+    if (!choices.includes(widget.value)) {
+        widget.value = fallback;
+    }
+}
+
+function updateGenerationOptions(node) {
+    const widgets = Object.fromEntries((node.widgets ?? []).map((w) => [w.name, w]));
+    const model = widgets.model?.value;
+    const modern = [STANDARD_25, STANDARD_26, FLASH_MODEL].includes(model);
+    const task = widgets.omni_reference_task_type?.value;
+    const edit = task === "edit";
+    const fixedRatio = edit || task === "extend" || (modern && FRAME_NODES.has(node.comfyClass));
+    const defaults = node._seedanceChoices;
+    if (widgets.draft) {
+        widgets.draft.disabled = model !== STANDARD_25;
+        if (widgets.draft.disabled) {
+            widgets.draft.value = false;
+        }
+    }
+    let resolutions = defaults.resolution;
+    if (widgets.draft?.value) {
+        resolutions = ["480p"];
+    } else if (model === STANDARD_26) {
+        resolutions = ["720p", "1080p", "4k"];
+    } else if (model === FLASH_MODEL || model === "doubao-seedance-2-0-fast-260128" || model === "doubao-seedance-2-0-mini-260615") {
+        resolutions = ["480p", "720p"];
+    }
+    setChoices(widgets.resolution, resolutions, widgets.draft?.value ? "480p" : "720p");
+    setChoices(widgets.output_format, modern ? ["mp4", "mov"] : ["mp4"], "mp4");
+    setChoices(widgets.ratio, fixedRatio ? ["adaptive"] : defaults.ratio, "adaptive");
+    const durations = modern ? defaults.duration : SHORT_DURATIONS;
+    setChoices(widgets.duration, edit ? ["-1"] : durations, modern ? "-1" : "5");
+    if (node.comfyClass === OMNI_NODE) {
+        stabilizeMediaInputs(node, model === FLASH_MODEL);
+    }
+    node.graph?.setDirtyCanvas(true, true);
+}
+
+function stabilizeMediaInputs(node, isFlash) {
     if (node._seedance25Stabilizing) {
         return;
     }
 
     node._seedance25Stabilizing = true;
     try {
-        const isFlash = node.widgets?.find((widget) => widget.name === "model")?.value === FLASH_MODEL;
-        const resolution = node.widgets?.find((widget) => widget.name === "resolution");
-        if (resolution) {
-            resolution.options.values = isFlash ? ["480p", "720p"] : ["480p", "720p", "1080p"];
-            if (!resolution.options.values.includes(resolution.value)) {
-                resolution.value = "720p";
-            }
-        }
         for (const [mediaType, config] of Object.entries(MEDIA_INPUTS)) {
             const limit = isFlash ? FLASH_LIMITS[mediaType] : config.limit;
             const pattern = new RegExp(`^${mediaType}_(\\d{2})$`);
@@ -69,8 +112,6 @@ function stabilizeMediaInputs(node) {
     } finally {
         node._seedance25Stabilizing = false;
     }
-
-    node.graph?.setDirtyCanvas(true, true);
 }
 
 function scheduleStabilize(node) {
@@ -79,31 +120,37 @@ function scheduleStabilize(node) {
     }
     node._seedance25StabilizeTimer = window.setTimeout(() => {
         node._seedance25StabilizeTimer = null;
-        stabilizeMediaInputs(node);
+        updateGenerationOptions(node);
     }, 32);
 }
 
 app.registerExtension({
     name: "ComfyUISeedance.Seedance25OmniDynamicInputs",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== NODE_NAME) {
+        if (nodeData.name !== OMNI_NODE && nodeData.name !== TEXT_NODE && !FRAME_NODES.has(nodeData.name)) {
             return;
         }
 
         const originalOnNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const result = originalOnNodeCreated?.apply(this, arguments);
-            const model = this.widgets?.find((widget) => widget.name === "model");
-            if (model) {
-                const originalCallback = model.callback;
-                const node = this;
-                model.callback = function () {
+            const node = this;
+            node._seedanceChoices = {};
+            for (const widget of node.widgets ?? []) {
+                if (["resolution", "duration", "ratio"].includes(widget.name)) {
+                    node._seedanceChoices[widget.name] = [...widget.options.values];
+                }
+                if (!["model", "omni_reference_task_type", "draft"].includes(widget.name)) {
+                    continue;
+                }
+                const originalCallback = widget.callback;
+                widget.callback = function () {
                     const result = originalCallback?.apply(this, arguments);
-                    stabilizeMediaInputs(node);
+                    updateGenerationOptions(node);
                     return result;
                 };
             }
-            stabilizeMediaInputs(this);
+            updateGenerationOptions(node);
             return result;
         };
 
@@ -114,6 +161,9 @@ app.registerExtension({
             return result;
         };
 
+        if (nodeData.name !== OMNI_NODE) {
+            return;
+        }
         const originalOnConnectionsChange = nodeType.prototype.onConnectionsChange;
         nodeType.prototype.onConnectionsChange = function () {
             const result = originalOnConnectionsChange?.apply(this, arguments);

@@ -11,14 +11,18 @@ MODEL_OPTIONS = [
 ]
 SEEDANCE_25_MODEL = "doubao-seedance-2-5-260628"
 SEEDANCE_25_FLASH_MODEL = "doubao-seedance-2-5-flash-261115"
+SEEDANCE_26_MODEL = "doubao-seedance-2-6-261215"
 SEEDANCE_25_MODEL_OPTIONS = [SEEDANCE_25_MODEL, SEEDANCE_25_FLASH_MODEL]
-ARK_MODEL_OPTIONS = [*MODEL_OPTIONS, *SEEDANCE_25_MODEL_OPTIONS]
+OMNI_MODEL_OPTIONS = [*SEEDANCE_25_MODEL_OPTIONS, SEEDANCE_26_MODEL]
+ARK_MODEL_OPTIONS = [*MODEL_OPTIONS, *OMNI_MODEL_OPTIONS]
 LAS_MODEL_OPTIONS = [
     "doubao-seedance-2-0-260128",
     "doubao-seedance-2-0-fast-260128",
 ]
 RESOLUTION_OPTIONS = ["480p", "720p", "1080p", "4k"]
-SEEDANCE_25_RESOLUTION_OPTIONS = ["480p", "720p", "1080p"]
+SEEDANCE_25_RESOLUTION_OPTIONS = RESOLUTION_OPTIONS
+OUTPUT_FORMAT_OPTIONS = ["mp4", "mov"]
+DRAFT_FINAL_RESOLUTIONS = ["1080p", "4k"]
 DURATION_OPTIONS = ["-1"] + [str(value) for value in range(4, 16)]
 NODE_DURATION_OPTIONS = [str(value) for value in range(4, 16)]
 RATIO_OPTIONS = ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
@@ -28,13 +32,22 @@ SEEDANCE_25_TASK_TYPE_OPTIONS = ["auto", "reference", "edit", "extend"]
 STANDARD_MODEL = "doubao-seedance-2-0-260128"
 FAST_MODEL = "doubao-seedance-2-0-fast-260128"
 MINI_MODEL = "doubao-seedance-2-0-mini-260615"
+# https://ark.volcengine.com/region:cn-beijing/docs/model-pricing#token-unit-price-pricing
 ARK_VIDEO_TOKEN_RATES_CNY_PER_MILLION = {
-    STANDARD_MODEL: {"with_video_input": 28.0, "without_video_input": 46.0},
+    STANDARD_MODEL: {
+        "with_video_input": {"480p": 28.0, "720p": 28.0, "1080p": 31.0, "4k": 16.0},
+        "without_video_input": {"480p": 46.0, "720p": 46.0, "1080p": 51.0, "4k": 26.0},
+    },
     FAST_MODEL: {"with_video_input": 22.0, "without_video_input": 37.0},
     MINI_MODEL: {"with_video_input": 14.0, "without_video_input": 23.0},
     SEEDANCE_25_MODEL: {
-        "with_video_input": {"480p": 42.0, "720p": 42.0, "1080p": 46.0},
-        "without_video_input": {"480p": 70.0, "720p": 70.0, "1080p": 77.0},
+        "with_video_input": {"480p": 42.0, "720p": 42.0, "1080p": 46.0, "4k": 19.0},
+        "without_video_input": {"480p": 70.0, "720p": 70.0, "1080p": 77.0, "4k": 31.0},
+    },
+    SEEDANCE_25_FLASH_MODEL: {"with_video_input": 28.0, "without_video_input": 46.0},
+    SEEDANCE_26_MODEL: {
+        "with_video_input": {"720p": 42.0, "1080p": 46.0, "4k": 19.0},
+        "without_video_input": {"720p": 70.0, "1080p": 77.0, "4k": 31.0},
     },
 }
 ACTIVE_VIDEO_STATUSES = {"queued", "pending", "running", "in_progress"}
@@ -60,15 +73,17 @@ def _validate_model_name(model_name, provider="ark"):
 
 
 def _validate_resolution(model_name, resolution):
-    normalized = str(resolution).strip()
+    normalized = str(resolution).strip().lower()
     if normalized not in RESOLUTION_OPTIONS:
         raise ValueError(f"resolution must be one of: {', '.join(RESOLUTION_OPTIONS)}.")
-    if model_name in {FAST_MODEL, MINI_MODEL} and normalized in {"1080p", "4k"}:
+    if model_name in {FAST_MODEL, MINI_MODEL, SEEDANCE_25_FLASH_MODEL} and normalized in {"1080p", "4k"}:
         raise ValueError(f"{model_name} does not support resolution {normalized}; use 480p or 720p.")
+    if model_name == SEEDANCE_26_MODEL and normalized == "480p":
+        raise ValueError("Seedance 2.6 does not support resolution 480p. Use 720p, 1080p or 4k.")
     return normalized
 
 
-def _validate_duration(duration):
+def _validate_duration(duration, model_name):
     if isinstance(duration, bool):
         raise ValueError("duration must be an integer.")
 
@@ -77,10 +92,18 @@ def _validate_duration(duration):
     except (TypeError, ValueError) as exc:
         raise ValueError("duration must be an integer.") from exc
 
-    if normalized == -1 or 4 <= normalized <= 15:
+    maximum = 30 if model_name in OMNI_MODEL_OPTIONS else 15
+    if normalized == -1 or 4 <= normalized <= maximum:
         return normalized
 
-    raise ValueError("duration must be -1 or an integer from 4 to 15.")
+    raise ValueError(f"duration must be -1 or an integer from 4 to {maximum}.")
+
+
+def _validate_output_format(output_format):
+    normalized = str(output_format).strip().lower()
+    if normalized not in OUTPUT_FORMAT_OPTIONS:
+        raise ValueError("output_format must be mp4 or mov.")
+    return normalized
 
 
 def _validate_ratio(ratio):
@@ -174,6 +197,8 @@ def build_generation_payload(
     content=None,
     prompt_required=True,
     provider="ark",
+    output_format="mp4",
+    draft=False,
 ):
     validated_model = _validate_model_name(model_name, provider=provider)
     cleaned_prompt = _clean_prompt(prompt, required=prompt_required)
@@ -188,15 +213,34 @@ def build_generation_payload(
     if not request_content:
         raise ValueError("content must contain a prompt or at least one reference.")
 
-    return {
+    payload = {
         "model": validated_model,
         "content": request_content,
         "resolution": _validate_resolution(validated_model, resolution),
-        "duration": _validate_duration(duration),
+        "duration": _validate_duration(duration, validated_model),
         "ratio": _validate_ratio(ratio),
         "generate_audio": bool(generate_audio),
         "watermark": bool(watermark),
     }
+    output_format = _validate_output_format(output_format)
+    if validated_model in OMNI_MODEL_OPTIONS:
+        payload["output_format"] = output_format
+        roles = [item.get("role") or ("first_frame" if item.get("type") == "image_url" else None)
+                 for item in request_content if item.get("type") != "text"]
+        if "first_frame" in roles or "last_frame" in roles:
+            if roles not in (["first_frame"], ["first_frame", "last_frame"]):
+                raise ValueError("Use one first_frame and an optional last_frame without other references.")
+            if payload["ratio"] != "adaptive":
+                raise ValueError("Seedance 2.5/2.6 frame generation requires ratio=adaptive.")
+    elif output_format != "mp4":
+        raise ValueError("MOV output requires Seedance 2.5 or 2.6.")
+    if not isinstance(draft, bool):
+        raise ValueError("draft must be a boolean.")
+    if draft:
+        if validated_model != SEEDANCE_25_MODEL or payload["resolution"] != "480p":
+            raise ValueError("Draft mode requires Seedance 2.5 standard at 480p.")
+        payload["draft"] = True
+    return payload
 
 
 def build_seedance_25_omni_payload(
@@ -209,10 +253,12 @@ def build_seedance_25_omni_payload(
     generate_audio,
     watermark,
     content,
+    output_format="mp4",
+    draft=False,
 ):
     validated_model = _validate_model_name(model_name)
-    if validated_model not in SEEDANCE_25_MODEL_OPTIONS:
-        raise ValueError(f"Seedance 2.5 Omni model must be one of: {', '.join(SEEDANCE_25_MODEL_OPTIONS)}.")
+    if validated_model not in OMNI_MODEL_OPTIONS:
+        raise ValueError(f"Seedance Omni model must be one of: {', '.join(OMNI_MODEL_OPTIONS)}.")
 
     normalized_task_type = str(task_type).strip().lower()
     if normalized_task_type not in SEEDANCE_25_TASK_TYPE_OPTIONS:
@@ -222,21 +268,8 @@ def build_seedance_25_omni_payload(
             + "."
         )
 
-    normalized_resolution = str(resolution).strip().lower()
-    if normalized_resolution not in SEEDANCE_25_RESOLUTION_OPTIONS:
-        raise ValueError(
-            "Seedance 2.5 resolution must be one of: "
-            + ", ".join(SEEDANCE_25_RESOLUTION_OPTIONS)
-            + "."
-        )
-
-    normalized_duration = _validate_seedance_25_duration(duration)
-    if validated_model == SEEDANCE_25_FLASH_MODEL and normalized_resolution not in {"480p", "720p"}:
-        raise ValueError("Seedance 2.5 Flash supports only 480p or 720p resolution.")
-    normalized_ratio = _validate_ratio(ratio)
-
     if not isinstance(content, list) or not content:
-        raise ValueError("Seedance 2.5 Omni requires at least one image, video, or audio reference.")
+        raise ValueError("Seedance Omni requires at least one image, video, or audio reference.")
 
     allowed_roles = {
         "image_url": "reference_image",
@@ -246,7 +279,7 @@ def build_seedance_25_omni_payload(
     counts = {content_type: 0 for content_type in allowed_roles}
     for item in content:
         if not isinstance(item, dict) or item.get("type") not in allowed_roles:
-            raise ValueError("Seedance 2.5 Omni content must contain only reference image, video, or audio items.")
+            raise ValueError("Seedance Omni content must contain only reference image, video, or audio items.")
         content_type = item["type"]
         if item.get("role") != allowed_roles[content_type]:
             raise ValueError(f"{content_type} role must be {allowed_roles[content_type]}.")
@@ -257,44 +290,36 @@ def build_seedance_25_omni_payload(
         limits = {"image_url": 10, "video_url": 5, "audio_url": 5}
     for content_type, limit in limits.items():
         if counts[content_type] > limit:
-            raise ValueError(f"Seedance 2.5 Omni supports at most {limit} {content_type} references.")
+            raise ValueError(f"Seedance Omni supports at most {limit} {content_type} references.")
 
+    payload = build_generation_payload(
+        validated_model, prompt, resolution, duration, ratio, generate_audio, watermark,
+        content=content, prompt_required=False, output_format=output_format, draft=draft,
+    )
     if normalized_task_type in {"edit", "extend"} and not counts["video_url"]:
-        raise ValueError(f"Seedance 2.5 Omni {normalized_task_type} requires at least one video reference.")
-    if normalized_task_type in {"edit", "extend"} and normalized_ratio != "adaptive":
-        raise ValueError(f"Seedance 2.5 Omni {normalized_task_type} requires ratio=adaptive.")
-    if normalized_task_type == "edit" and normalized_duration != -1:
-        raise ValueError("Seedance 2.5 Omni edit requires duration=-1.")
+        raise ValueError(f"Seedance Omni {normalized_task_type} requires at least one video reference.")
+    if normalized_task_type in {"edit", "extend"} and payload["ratio"] != "adaptive":
+        raise ValueError(f"Seedance Omni {normalized_task_type} requires ratio=adaptive.")
+    if normalized_task_type == "edit" and payload["duration"] != -1:
+        raise ValueError("Seedance Omni edit requires duration=-1.")
+    payload["omni_reference_task_type"] = normalized_task_type
+    return payload
 
-    request_content = []
-    cleaned_prompt = _clean_prompt(prompt, required=False)
-    if cleaned_prompt:
-        request_content.append({"type": "text", "text": cleaned_prompt})
-    request_content.extend(content)
 
+def build_draft_video_payload(draft_task_id, resolution, output_format="mp4", watermark=False):
+    task_id = str(draft_task_id or "").strip()
+    if not task_id:
+        raise ValueError("draft_task_id is required.")
+    resolution = str(resolution).strip().lower()
+    if resolution not in DRAFT_FINAL_RESOLUTIONS:
+        raise ValueError("Draft-to-Video requires 1080p or 4k resolution.")
     return {
-        "model": validated_model,
-        "content": request_content,
-        "omni_reference_task_type": normalized_task_type,
-        "resolution": normalized_resolution,
-        "duration": normalized_duration,
-        "ratio": normalized_ratio,
-        "generate_audio": bool(generate_audio),
+        "model": SEEDANCE_25_MODEL,
+        "content": [{"type": "draft_task", "draft_task": {"id": task_id}}],
+        "resolution": resolution,
+        "output_format": _validate_output_format(output_format),
         "watermark": bool(watermark),
-        "output_format": "mp4",
     }
-
-
-def _validate_seedance_25_duration(duration):
-    if isinstance(duration, bool):
-        raise ValueError("duration must be an integer.")
-    try:
-        normalized = int(str(duration).strip())
-    except (TypeError, ValueError) as exc:
-        raise ValueError("duration must be an integer.") from exc
-    if normalized == -1 or 4 <= normalized <= 30:
-        return normalized
-    raise ValueError("Seedance 2.5 duration must be -1 or an integer from 4 to 30.")
 
 
 def submit_video_generation(client, model_name, payload, provider="ark"):
@@ -384,7 +409,7 @@ def estimate_ark_video_cost(model_name, task_info, has_video_input, resolution=N
     rate_key = "with_video_input" if has_video_input else "without_video_input"
     unit_rate = rates[rate_key]
     if isinstance(unit_rate, dict):
-        normalized_resolution = str(resolution or task_info.get("resolution") or "").strip().lower()
+        normalized_resolution = str(task_info.get("resolution") or resolution or "720p").strip().lower()
         unit_rate = unit_rate.get(normalized_resolution)
         if unit_rate is None:
             return None

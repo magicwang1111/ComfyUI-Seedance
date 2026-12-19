@@ -1,6 +1,6 @@
 # Examples
 
-This folder contains eleven starter workflows for Seedance generation, assets, preview, and V3 postpaid custom voices:
+This folder contains twelve starter workflows for Seedance generation, assets, preview, and V3 postpaid custom voices.
 
 - `01_comfyui_seedance_text_workflow.json`
   Uses `ComfyUI-Seedance Text-to-Video` and pipes the returned `url` into `ComfyUI-Seedance Preview Video`.
@@ -35,4 +35,7 @@ This folder contains eleven starter workflows for Seedance generation, assets, p
 - `11_comfyui_seedance_25_asset_omni_workflow.json`
   Creates an asset group, uploads a local image as an Ark asset, and connects `Upload Asset.asset_uri` directly to the dynamic `asset_01` input on Seedance 2.5 Omni. Change `Upload Asset.asset_type` and its local media input to use a video or audio asset; the Omni node resolves the type through Ark.
 
-Prepare `config.local.json` first, then import the workflow you want to start from.
+- [12_comfyui_seedance_26_omni_workflow.json](./12_comfyui_seedance_26_omni_workflow.json)
+  Generates a 4-second, 720p, 16:9 MP4 with audio from a single image using Seedance 2.6 on Ark. Save [the official strawberry biscuit image](https://arkdocs.tos-cn-beijing.volces.com/images/video-generation/seedance2.5_reference1.png) as `ComfyUI/input/seedance_ark_strawberry.png` or select a different image in `LoadImage` and adjust the prompt. The saved Omni node type retains its original 2.5 name. The `model` selector determines which version runs.
+
+Prepare `config.local.json` first, then import the workflow. Queuing a generation workflow can incur API charges.

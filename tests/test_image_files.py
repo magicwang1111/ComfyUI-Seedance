@@ -293,6 +293,26 @@ class ImageFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([base64.b64decode(item["image_url"]["url"].split(",", 1)[1]) for item in content],
                          [(self.owner / filename).read_bytes() for filename in ("first.jpg", "second.jpg")])
 
+    async def test_26_omni_graph_preserves_format_and_direct_image(self):
+        picture = self.picture()
+        graph = self.graph()
+        graph["target"]["inputs"] = dict(
+            model="doubao-seedance-2-6-261215", omni_reference_task_type="reference", prompt="demo",
+            resolution="4k", duration="30", ratio="16:9", generate_audio="开启", watermark=False,
+            output_format="mov", draft=False, image_01=["source", 0],
+        )
+        with patch.dict(core_nodes.NODE_CLASS_MAPPINGS, {"Target": plugin.Seedance25OmniNode}), \
+             patch.object(plugin, "_load_json_config", return_value={}), \
+             patch.object(core_nodes.LoadImage, "load_image", side_effect=AssertionError("LoadImage executed")), \
+             patch.object(plugin, "_run_video_payload", return_value=("video", "id", "file")) as run:
+            await self.execute(graph)
+        payload, provider = run.call_args.args
+        self.assertEqual(provider, "ark")
+        self.assertEqual(payload["model"], "doubao-seedance-2-6-261215")
+        self.assertEqual((payload["resolution"], payload["duration"], payload["output_format"]), ("4k", 30, "mov"))
+        self.assertNotIn("draft", payload)
+        self.assertEqual(base64.b64decode(payload["content"][1]["image_url"]["url"].split(",", 1)[1]), picture.read_bytes())
+
     def test_first_image_conversion_never_converts_remaining_batch(self):
         class FirstOnly:
             ndim = 4

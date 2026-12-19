@@ -7,6 +7,8 @@ const GENERATION_NODE_NAMES = new Set([
     "ComfyUI-Seedance First-Last-Frame-to-Video",
     "ComfyUI-Seedance Asset Model-to-Video",
     "ComfyUI-Seedance Multimodal-to-Video",
+    "ComfyUI-Seedance 2.5 Omni-to-Video",
+    "ComfyUI-Seedance Draft-to-Video",
 ]);
 
 function getOrCreateCostWidget(node) {
@@ -25,6 +27,7 @@ function getOrCreateCostWidget(node) {
     widget.inputEl.style.border = "none";
     widget.inputEl.style.backgroundColor = "transparent";
     widget.serialize = false;
+    widget.options.serialize = false;
     return widget;
 }
 

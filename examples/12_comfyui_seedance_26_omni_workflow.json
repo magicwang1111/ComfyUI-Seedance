@@ -1,0 +1,71 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [95, 195],
+      "size": [330, 385],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [1]},
+        {"name": "MASK", "type": "MASK", "links": null}
+      ],
+      "properties": {"Node name for S&R": "LoadImage"},
+      "widgets_values": ["seedance_ark_strawberry.png", "image"]
+    },
+    {
+      "id": 2,
+      "type": "ComfyUI-Seedance 2.5 Omni-to-Video",
+      "pos": [515, 195],
+      "size": [510, 560],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [{"name": "image_01", "type": "IMAGE", "link": 1}],
+      "outputs": [
+        {"name": "url", "type": "STRING", "links": [2]},
+        {"name": "video_id", "type": "STRING", "links": null},
+        {"name": "file_path", "type": "STRING", "links": null}
+      ],
+      "properties": {"Node name for S&R": "ComfyUI-Seedance 2.5 Omni-to-Video"},
+      "widgets_values": [
+        "doubao-seedance-2-6-261215",
+        "reference",
+        "参考@图片1的金黄圆形夹心饼干，制作明亮的草莓果酱广告。浅粉色背景，柔和的侧逆光。镜头微距缓缓推进，饼干在空中轻轻转动，顶层饼干微微抬起，晶莹的红色草莓酱拉出短短的细丝，随后轻轻合拢。两颗新鲜草莓掠过画面边缘。最后一秒饼干完整居中，果酱光泽清晰。全程一镜到底，只有轻快的木琴和清脆的咔哒音效，无人声，无文字。",
+        "720p",
+        "4",
+        "16:9",
+        "开启",
+        false,
+        "mp4",
+        false
+      ]
+    },
+    {
+      "id": 3,
+      "type": "ComfyUI-Seedance Preview Video",
+      "pos": [1115, 195],
+      "size": [415, 280],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [{"name": "video_url", "type": "STRING", "link": 2}],
+      "outputs": [{"name": "file_path", "type": "STRING", "links": null}],
+      "properties": {"Node name for S&R": "ComfyUI-Seedance Preview Video"},
+      "widgets_values": []
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "IMAGE"],
+    [2, 2, 0, 3, 0, "STRING"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {"ds": {"scale": 0.9, "offset": [35, 0]}},
+  "version": 0.4
+}

@@ -18,6 +18,7 @@ import torch
 from .image_files import ImageFile, image_input_files, required_image_inputs
 
 from .api import (
+    ARK_MODEL_OPTIONS,
     AssetAPIError,
     AssetClient,
     LASAssetClient,
@@ -33,16 +34,17 @@ from .api import (
     DEFAULT_SPEECH_WAIT_TIMEOUT,
     DEFAULT_OSS_SIGNED_URL_EXPIRES,
     DEFAULT_UPLOAD_TIMEOUT,
+    DRAFT_FINAL_RESOLUTIONS,
     IMAGE_DATA_URL_MAX_SIZE_BYTES,
     MODEL_OPTIONS,
     LAS_MODEL_OPTIONS,
     NODE_DURATION_OPTIONS,
+    OMNI_MODEL_OPTIONS,
+    OUTPUT_FORMAT_OPTIONS,
     RATIO_OPTIONS,
     RESOLUTION_OPTIONS,
     SEEDANCE_25_DURATION_OPTIONS,
     SEEDANCE_25_MODEL,
-    SEEDANCE_25_MODEL_OPTIONS,
-    SEEDANCE_25_RESOLUTION_OPTIONS,
     SEEDANCE_25_TASK_TYPE_OPTIONS,
     VideoAPIError,
     SpeechAPIError,
@@ -51,6 +53,7 @@ from .api import (
     build_voice_clone_payload,
     build_audio_reference_payload,
     build_asset_image_reference_payload,
+    build_draft_video_payload,
     build_first_frame_payload,
     build_generation_payload,
     build_seedance_25_omni_payload,
@@ -125,9 +128,11 @@ SEEDANCE_ASSET_URI_PATTERN = re.compile(r"^asset://(asset-.+)$", re.IGNORECASE)
 
 class Seedance25DynamicInputs(dict):
     def __contains__(self, key):
-        return self._input_type(key) is not None
+        return super().__contains__(key) or self._input_type(key) is not None
 
     def __getitem__(self, key):
+        if super().__contains__(key):
+            return super().__getitem__(key)
         input_type = self._input_type(key)
         if input_type is None:
             raise KeyError(key)
@@ -562,6 +567,12 @@ def _speech_client():
 
 def _raise_with_api_guidance(exc):
     provider = _resolve_api_provider(_load_json_config())
+    if provider == "ark" and exc.status_code == 404 and "[ModelNotOpen]" in exc.message:
+        raise ValueError(
+            f"{exc} Check model activation for the account that owns this API key. "
+            "If you just activated it, allow a few minutes for the change to take effect."
+        ) from exc
+
     if exc.status_code in {401, 403}:
         credential_name = "las_api_key" if provider == "las" else "api_key"
         raise ValueError(
@@ -648,6 +659,12 @@ def _print_video_cost(model, task_id, cost_summary):
         print(message.encode("ascii", "backslashreplace").decode("ascii"))
 
 
+def _video_result_ui(task_info, task_id, cost_summary):
+    if task_info.get("draft"):
+        cost_summary += f"\nDraft ID: {task_id}"
+    return {"seedance_cost": [cost_summary]}
+
+
 def _handed_result(handed):
     """Turn the hook's answer into this node's return value."""
     if handed.get("state") == "waiting":
@@ -662,7 +679,7 @@ def _handed_result(handed):
     )
     _print_video_cost(model, task_id, cost_summary)
     return {
-        "ui": {"seedance_cost": [cost_summary]},
+        "ui": _video_result_ui(task_info, task_id, cost_summary),
         "result": (handed["video_url"], task_id, ""),
     }
 
@@ -699,6 +716,15 @@ def _build_cost_summary(model_name, task_info, has_video_input, provider, resolu
     if provider != "ark":
         return f"Token 用量：{token_text}｜预估费用：不可用（当前 {provider.upper()} 模式未配置单价）"
 
+    if has_video_input is None:
+        # The final task inherits the draft's original references, which a task ID alone cannot reveal.
+        with_video = estimate_ark_video_cost(model_name, task_info, True, resolution)
+        without_video = estimate_ark_video_cost(model_name, task_info, False, resolution)
+        if with_video and without_video:
+            return (f"Token 用量：{token_text}｜成片预估费用：样片含视频输入 ¥{with_video['estimated_cost_cny']:.4f}，"
+                    f"不含视频输入 ¥{without_video['estimated_cost_cny']:.4f}")
+        return f"Token 用量：{token_text}｜预估费用：不可用（未知模型单价）"
+
     estimate = estimate_ark_video_cost(model_name, task_info, has_video_input, resolution=resolution)
     if estimate is None:
         return f"Token 用量：{token_text}｜预估费用：不可用（未知模型单价）"
@@ -715,7 +741,7 @@ def _build_cost_summary(model_name, task_info, has_video_input, provider, resolu
 def _build_video_result(client, task_id, task_info, cost_summary):
     remote_video_url = extract_result_video_url(client, task_id, task_info)
     return {
-        "ui": {"seedance_cost": [cost_summary]},
+        "ui": _video_result_ui(task_info, task_id, cost_summary),
         "result": (remote_video_url, task_id, ""),
     }
 
@@ -737,18 +763,6 @@ def _build_preview_result(video_url, filename_prefix, save_output):
     filename_prefix = str(filename_prefix or "").strip() or DEFAULT_FILENAME_PREFIX
     output_dir = folder_paths.get_output_directory()
     full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, output_dir)
-    while True:
-        saved_name = f"{filename}_{counter:05}_.mp4"
-        file_path = os.path.join(full_output_folder, saved_name)
-        try:
-            Path(file_path).touch(exist_ok=False)
-            break
-        except FileExistsError:
-            counter += 1
-
-    # Write to a side file and publish it with one rename, so a killed or
-    # failed download never leaves a truncated video under the final name.
-    partial_path = file_path + ".part"
     hook = _workflow_hook()
     accounted = 0
 
@@ -761,16 +775,33 @@ def _build_preview_result(video_url, filename_prefix, save_output):
             _hook_call(hook, "downloaded", size)
             accounted += size
 
+    # A signed URL may have no file extension. Inspect the QuickTime brand before reserving the final name.
+    with tempfile.NamedTemporaryFile(dir=full_output_folder, suffix=".part", delete=False) as temp:
+        partial_path = temp.name
+    reserved = None
     try:
         with _runtime_client() as client:
             if hook is None:
                 client.download_to_file(video_url, partial_path)
             else:
                 client.download_to_file(video_url, partial_path, on_chunk=on_chunk)
-        os.replace(partial_path, file_path)
+        with open(partial_path, "rb") as source:
+            quicktime = source.read(12)[4:] == b"ftypqt  "
+        extension = "mov" if quicktime or urllib.parse.urlsplit(video_url).path.lower().endswith(".mov") else "mp4"
+        while True:
+            saved_name = f"{filename}_{counter:05}_.{extension}"
+            file_path = os.path.join(full_output_folder, saved_name)
+            try:
+                Path(file_path).touch(exist_ok=False)
+                reserved = file_path
+                break
+            except FileExistsError:
+                counter += 1
+        os.replace(partial_path, reserved)
     except BaseException:
         Path(partial_path).unlink(missing_ok=True)
-        Path(file_path).unlink(missing_ok=True)
+        if reserved is not None:
+            Path(reserved).unlink(missing_ok=True)
         if hook is not None and accounted:
             _hook_call(hook, "downloaded", -accounted)
         raise
@@ -796,27 +827,37 @@ def _build_generation_result(
     watermark,
     content=None,
     prompt_required=True,
+    output_format="mp4",
+    draft=False,
 ):
     config_data = _load_json_config()
     provider = _resolve_api_provider(config_data)
+    payload = build_generation_payload(
+        model,
+        prompt,
+        resolution,
+        duration,
+        ratio,
+        generate_audio=generate_audio,
+        watermark=watermark,
+        content=content,
+        prompt_required=prompt_required,
+        provider=provider,
+        output_format=output_format,
+        draft=draft,
+    )
+    return _run_video_payload(payload, provider)
+
+
+def _run_video_payload(payload, provider):
+    model = payload["model"]
+    has_video_input = None if payload["content"][0]["type"] == "draft_task" else _payload_has_video_input(payload)
     with _runtime_client() as client:
-        payload = build_generation_payload(
-            model,
-            prompt,
-            resolution,
-            duration,
-            ratio,
-            generate_audio=generate_audio,
-            watermark=watermark,
-            content=content,
-            prompt_required=prompt_required,
-            provider=provider,
-        )
         task_id, task_info = _submit_and_wait(client, model, payload, provider)
         cost_summary = _build_cost_summary(
             model,
             task_info,
-            _payload_has_video_input(payload),
+            has_video_input,
             provider,
             resolution=payload.get("resolution"),
         )
@@ -824,14 +865,15 @@ def _build_generation_result(
         return _build_video_result(client, task_id, task_info, cost_summary)
 
 
-def _common_generation_inputs():
-    config_data = _load_json_config()
-    provider = _resolve_api_provider(config_data)
+def _common_generation_inputs(models=None, durations=NODE_DURATION_OPTIONS):
+    if models is None:
+        provider = _resolve_api_provider(_load_json_config())
+        models = LAS_MODEL_OPTIONS if provider == "las" else MODEL_OPTIONS
     return {
-        "model": (LAS_MODEL_OPTIONS if provider == "las" else MODEL_OPTIONS, {"default": "doubao-seedance-2-0-fast-260128"}),
+        "model": (models, {"default": "doubao-seedance-2-0-fast-260128"}),
         "prompt": ("STRING", {"multiline": True, "default": ""}),
         "resolution": (RESOLUTION_OPTIONS, {"default": "720p"}),
-        "duration": (NODE_DURATION_OPTIONS, {"default": "5"}),
+        "duration": (durations, {"default": "5"}),
         "ratio": (RATIO_OPTIONS, {"default": "adaptive"}),
         "generate_audio": ("BOOLEAN", {"default": True}),
         "watermark": ("BOOLEAN", {"default": False}),
@@ -854,50 +896,56 @@ def _multimodal_optional_inputs():
     return inputs
 
 
+def _video_output_inputs():
+    return {
+        "output_format": (OUTPUT_FORMAT_OPTIONS, {"default": "mp4"}),
+        "draft": ("BOOLEAN", {"default": False, "tooltip": "Seedance 2.5 only. Create a separately billed 480p preview."}),
+    }
+
+
+def _text_or_frame_inputs(**optional):
+    if _resolve_api_provider(_load_json_config()) == "ark":
+        required = _common_generation_inputs(ARK_MODEL_OPTIONS, SEEDANCE_25_DURATION_OPTIONS)
+        optional.update(_video_output_inputs())
+    else:
+        required = _common_generation_inputs(LAS_MODEL_OPTIONS)
+    return {"required": required, "optional": optional}
+
+
 def _seedance_25_omni_inputs():
     return {
         "required": {
-            "model": (SEEDANCE_25_MODEL_OPTIONS, {"default": SEEDANCE_25_MODEL}),
+            "model": (OMNI_MODEL_OPTIONS, {"default": SEEDANCE_25_MODEL}),
             "omni_reference_task_type": (SEEDANCE_25_TASK_TYPE_OPTIONS, {"default": "auto"}),
             "prompt": ("STRING", {"multiline": True, "default": ""}),
-            "resolution": (SEEDANCE_25_RESOLUTION_OPTIONS, {"default": "720p"}),
+            "resolution": (RESOLUTION_OPTIONS, {"default": "720p"}),
             "duration": (SEEDANCE_25_DURATION_OPTIONS, {"default": "-1"}),
             "ratio": (RATIO_OPTIONS, {"default": "adaptive"}),
             "generate_audio": (SEEDANCE_25_TOGGLE_OPTIONS, {"default": "开启"}),
             "watermark": ("BOOLEAN", {"default": False}),
         },
-        "optional": Seedance25DynamicInputs(),
+        "optional": Seedance25DynamicInputs(_video_output_inputs()),
     }
 
 
 def _first_frame_inputs():
-    return {
-        "required": {
-            **_common_generation_inputs(),
-        },
-        "optional": {
-            "image": ("IMAGE",),
-            "image_asset_uri": ("STRING", {"default": ""}),
-            "reference_video": ("VIDEO",),
-            "reference_video_asset_uri": ("STRING", {"default": ""}),
-            "reference_audio": ("AUDIO",),
-            "reference_audio_asset_uri": ("STRING", {"default": ""}),
-        },
-    }
+    return _text_or_frame_inputs(
+        image=("IMAGE",),
+        image_asset_uri=("STRING", {"default": ""}),
+        reference_video=("VIDEO",),
+        reference_video_asset_uri=("STRING", {"default": ""}),
+        reference_audio=("AUDIO",),
+        reference_audio_asset_uri=("STRING", {"default": ""}),
+    )
 
 
 def _first_last_frame_inputs():
-    return {
-        "required": {
-            **_common_generation_inputs(),
-        },
-        "optional": {
-            "first_image": ("IMAGE",),
-            "first_image_asset_uri": ("STRING", {"default": ""}),
-            "last_image": ("IMAGE",),
-            "last_image_asset_uri": ("STRING", {"default": ""}),
-        },
-    }
+    return _text_or_frame_inputs(
+        first_image=("IMAGE",),
+        first_image_asset_uri=("STRING", {"default": ""}),
+        last_image=("IMAGE",),
+        last_image_asset_uri=("STRING", {"default": ""}),
+    )
 
 
 def _asset_model_inputs():
@@ -1593,7 +1641,7 @@ def _collect_seedance_25_reference_content(dynamic_inputs):
         index = int(raw_index)
         limit = SEEDANCE_25_DYNAMIC_INPUT_LIMITS[media_type]
         if index > limit:
-            raise ValueError(f"Seedance 2.5 Omni supports at most {limit} {media_type} references.")
+            raise ValueError(f"Seedance Omni supports at most {limit} {media_type} references.")
         grouped[media_type].append((index, value))
 
     content = []
@@ -1615,7 +1663,7 @@ def _collect_seedance_25_reference_content(dynamic_inputs):
                 normalized_uri = str(asset_uri or "").strip()
                 match = SEEDANCE_ASSET_URI_PATTERN.fullmatch(normalized_uri)
                 if match is None:
-                    raise ValueError("Seedance 2.5 Omni asset inputs must use asset://asset-... format.")
+                    raise ValueError("Seedance Omni asset inputs must use asset://asset-... format.")
                 try:
                     asset_info = client.get_asset(match.group(1), project_name=project_name)
                 except AssetAPIError as exc:
@@ -1628,13 +1676,13 @@ def _collect_seedance_25_reference_content(dynamic_inputs):
                 }.get(asset_type)
                 if builder is None:
                     raise ValueError(
-                        f"Seedance 2.5 Omni asset {normalized_uri} has unsupported AssetType: "
+                        f"Seedance Omni asset {normalized_uri} has unsupported AssetType: "
                         f"{asset_info.get('AssetType') or 'missing'}."
                     )
                 content.append(builder(normalized_uri))
 
     if not content:
-        raise ValueError("Seedance 2.5 Omni requires at least one image, video, or audio reference.")
+        raise ValueError("Seedance Omni requires at least one image, video, or audio reference.")
     return content
 
 
@@ -1684,9 +1732,9 @@ class SeedanceTextNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": _common_generation_inputs()}
+        return _text_or_frame_inputs()
 
-    def generate(self, model, prompt, resolution, duration, ratio, generate_audio, watermark):
+    def generate(self, model, prompt, resolution, duration, ratio, generate_audio, watermark, output_format="mp4", draft=False):
         return _build_generation_result(
             model,
             prompt,
@@ -1695,6 +1743,8 @@ class SeedanceTextNode:
             ratio,
             generate_audio,
             watermark,
+            output_format=output_format,
+            draft=draft,
         )
 
 
@@ -1824,7 +1874,14 @@ class SeedanceFirstFrameNode(_ImageInputNode):
         reference_audio_asset_uri="",
         dynprompt=None,
         unique_id=None,
+        output_format="mp4",
+        draft=False,
     ):
+        if model in OMNI_MODEL_OPTIONS and (
+            reference_video is not None or reference_audio is not None
+            or _normalize_optional_string(reference_video_asset_uri) or _normalize_optional_string(reference_audio_asset_uri)
+        ):
+            raise ValueError("Seedance 2.5/2.6 first frames cannot mix with video or audio references. Use Omni-to-Video.")
         image = _resolve_image_input(image, dynprompt, unique_id, "image")
         return _build_generation_result(
             model,
@@ -1843,6 +1900,8 @@ class SeedanceFirstFrameNode(_ImageInputNode):
                 reference_audio_asset_uri=reference_audio_asset_uri,
             ),
             prompt_required=False,
+            output_format=output_format,
+            draft=draft,
         )
 
 
@@ -1872,6 +1931,8 @@ class SeedanceFirstLastFrameNode(_ImageInputNode):
         last_image_asset_uri="",
         dynprompt=None,
         unique_id=None,
+        output_format="mp4",
+        draft=False,
     ):
         first_image = _resolve_image_input(first_image, dynprompt, unique_id, "first_image")
         last_image = _resolve_image_input(last_image, dynprompt, unique_id, "last_image")
@@ -1890,6 +1951,8 @@ class SeedanceFirstLastFrameNode(_ImageInputNode):
                 last_image_asset_uri=last_image_asset_uri,
             ),
             prompt_required=False,
+            output_format=output_format,
+            draft=draft,
         )
 
 
@@ -2045,7 +2108,8 @@ class Seedance25OmniNode(_ImageInputNode):
     FUNCTION = "generate"
     OUTPUT_NODE = True
     CATEGORY = NODE_CATEGORY
-    DESCRIPTION = "Seedance 2.5 omni-reference generation with dynamic image, video, and audio inputs."
+    SEARCH_ALIASES = ["Seedance 2.6", "Seedance 2.5", "Seedance 2.5 Flash", "全模态参考", "视频编辑", "视频延长"]
+    DESCRIPTION = "Seedance 2.5, 2.5 Flash and 2.6 reference generation, editing and extension on Ark."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -2063,12 +2127,14 @@ class Seedance25OmniNode(_ImageInputNode):
         watermark,
         dynprompt=None,
         unique_id=None,
+        output_format="mp4",
+        draft=False,
         **dynamic_inputs,
     ):
         config_data = _load_json_config()
         provider = _resolve_api_provider(config_data)
         if provider != "ark":
-            raise ValueError("Seedance 2.5 Omni is only supported when api_provider='ark'.")
+            raise ValueError("Seedance Omni is only supported when api_provider='ark'.")
 
         # Account Manager may own this call: answer before reading or
         # uploading any reference, so a resumed prompt never repeats them.
@@ -2092,6 +2158,8 @@ class Seedance25OmniNode(_ImageInputNode):
             _seedance_25_toggle_enabled(generate_audio, "generate_audio"),
             bool(watermark),
             content,
+            output_format=output_format,
+            draft=draft,
         )
         if hook is not None:
             handed = _hook_call(hook, "submit", model, payload, provider, context={
@@ -2102,17 +2170,32 @@ class Seedance25OmniNode(_ImageInputNode):
             })
             if handed is not None:
                 return _handed_result(handed)
-        with _runtime_client() as client:
-            task_id, task_info = _submit_and_wait(client, model, payload, provider)
-            cost_summary = _build_cost_summary(
-                model,
-                task_info,
-                _payload_has_video_input(payload),
-                provider,
-                resolution=payload["resolution"],
-            )
-            _print_video_cost(model, task_id, cost_summary)
-            return _build_video_result(client, task_id, task_info, cost_summary)
+        return _run_video_payload(payload, provider)
+
+
+class SeedanceDraftToVideoNode:
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("url", "video_id", "file_path")
+    FUNCTION = "generate"
+    OUTPUT_NODE = True
+    CATEGORY = NODE_CATEGORY
+    DESCRIPTION = "Create a separately billed 1080p or 4K video from an approved Seedance 2.5 draft ID."
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "draft_task_id": ("STRING", {"default": "", "tooltip": "Paste the video_id of a successful Seedance 2.5 draft."}),
+            "resolution": (DRAFT_FINAL_RESOLUTIONS, {"default": "1080p"}),
+            "output_format": (OUTPUT_FORMAT_OPTIONS, {"default": "mp4"}),
+            "watermark": ("BOOLEAN", {"default": False}),
+        }}
+
+    def generate(self, draft_task_id, resolution, output_format="mp4", watermark=False):
+        provider = _resolve_api_provider(_load_json_config())
+        if provider != "ark":
+            raise ValueError("Draft-to-Video requires api_provider='ark'.")
+        payload = build_draft_video_payload(draft_task_id, resolution, output_format, watermark)
+        return _run_video_payload(payload, provider)
 
 
 class SeedanceTrustedPersonAssetNode(_ImageInputNode):

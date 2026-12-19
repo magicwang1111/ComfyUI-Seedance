@@ -2,7 +2,7 @@
 
 `ComfyUI-Seedance` is a small ComfyUI custom node pack for generating Seedance videos through Volcengine Ark or LAS.
 
-It exposes fourteen nodes under the `ComfyUI-Seedance` category:
+The `ComfyUI-Seedance` category contains sixteen nodes.
 
 - `ComfyUI-Seedance Text-to-Video`
 - `ComfyUI-Seedance First-Frame-to-Video`
@@ -14,7 +14,8 @@ It exposes fourteen nodes under the `ComfyUI-Seedance` category:
 - `ComfyUI-Seedance Trusted Person Asset`
 - `ComfyUI-Seedance Upload Image Asset`
 - `ComfyUI-Seedance Multimodal-to-Video`
-- `ComfyUI-Seedance 2.5 Omni-to-Video`
+- `ComfyUI-Seedance Omni-to-Video`
+- `ComfyUI-Seedance Draft-to-Video`
 - `ComfyUI-Seedance Preview Video`
 - `ComfyUI-Seedance Voice Clone V3 Train`
 - `ComfyUI-Seedance Voice Clone V3 Query`
@@ -22,10 +23,16 @@ It exposes fourteen nodes under the `ComfyUI-Seedance` category:
 
 ## What It Supports
 
-- Model switching inside every generation node:
-  - `doubao-seedance-2-0-260128`
-  - `doubao-seedance-2-0-fast-260128`
-  - `doubao-seedance-2-0-mini-260615`
+Ark supports the following models in `Omni-to-Video`, `Text-to-Video`, `First-Frame-to-Video` and `First-Last-Frame-to-Video`.
+
+| Model | Ark model ID | Resolutions | Omni limits (images / videos / audio clips) |
+| --- | --- | --- | --- |
+| Seedance 2.6 | `doubao-seedance-2-6-261215` | 720p, 1080p, 4k | 30 / 10 / 10 |
+| Seedance 2.5 | `doubao-seedance-2-5-260628` | 480p, 720p, 1080p, 4k | 30 / 10 / 10 |
+| Seedance 2.5 Flash | `doubao-seedance-2-5-flash-261115` | 480p, 720p | 10 / 5 / 5 |
+
+- Start with the [4-second Seedance 2.6 example](./examples/12_comfyui_seedance_26_omni_workflow.json). Select a local image or follow the [example setup](./examples/README.md) for the strawberry reference. Running the workflow submits a billable Ark task.
+- Seedance 2.0 standard, Fast and Mini remain available on Ark in the text and frame nodes, `Asset Model-to-Video` and `Multimodal-to-Video`. LAS supports Seedance 2.0 standard and Fast.
 - `api_provider: "ark"` through `https://ark.cn-beijing.volces.com/api/v3`
 - `api_provider: "las"` through `https://operator.las.cn-shanghai.volces.com/api/v1`
 - Seedance-native parameter names:
@@ -69,7 +76,7 @@ The generation nodes mirror the official Seedance image/video input modes instea
 - `Text-to-Video`
   Pure text generation. `prompt` is required.
 - `First-Frame-to-Video`
-  Accepts either a local `IMAGE` or an `image_asset_uri` as `first_frame`, plus optional local or asset-backed video/audio references.
+  Accepts a local `IMAGE` or an `image_asset_uri` as `first_frame`. For Seedance 2.5 and 2.6, use Omni for mixed references.
 - `First-Last-Frame-to-Video`
   Accepts local or asset-backed `first_frame` and `last_frame` references.
 - `Asset Model-to-Video`
@@ -86,15 +93,18 @@ The generation nodes mirror the official Seedance image/video input modes instea
   Creates the H5 real-person validation session, writes the resulting `GroupId` into the node, then uploads an image into that verified Asset Group.
 - `Multimodal-to-Video`
   Uses reference inputs only, and each slot can now be filled by either local media or a direct asset URI.
+- `Omni-to-Video`
+  Generates from image, video or audio references, edits an existing video or extends it in either direction.
+- `Draft-to-Video`
+  Creates a separately billed 1080p or 4K video from a successful Seedance 2.5 standard draft.
 
 ## Current API Notes
 
-- Ark supports the standard, Fast, and Mini models. LAS supports only the standard and Fast models; LAS rejects Mini even if an old workflow supplies it.
-- `resolution` supports `480p`, `720p`, `1080p`, and `4k`.
+- Seedance 2.5 and 2.6 accept `duration=-1` for automatic timing or 4–30 whole seconds. These models use `ratio=adaptive` for first-frame and first/last-frame tasks. The first image determines the output aspect ratio.
+- Choose `output_format=mp4` (default) or `mov` for Seedance 2.5 and 2.6. Browser support for MOV and 10-bit HEVC varies. Use a local player such as VLC if needed.
 - `doubao-seedance-2-0-fast-260128` and `doubao-seedance-2-0-mini-260615` only support `480p` and `720p`.
 - `doubao-seedance-2-0-260128` supports `480p`, `720p`, `1080p`, and `4k`.
-- The node UI exposes `duration` as integers `4` through `15` for strict control.
-- The backend payload builder still understands `-1` as model-auto duration for direct API use.
+- Seedance 2.0 nodes offer 4–15 seconds. The payload builder also accepts `-1` for automatic duration.
 - `ratio` is limited to `adaptive`, `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, and `21:9`.
 - `Text-to-Video` requires a non-empty `prompt`.
 - The non-text generation nodes allow an empty `prompt` and omit the text item from `content`.
@@ -336,7 +346,11 @@ Priority:
 6. To use V3 voice cloning, add the separate new-console `speech_api_key` or set `SEEDANCE_SPEECH_API_KEY`.
 7. Restart ComfyUI.
 
+To check activation without generating a video, run `python scripts/check_seedance_models.py` in the plugin folder with ComfyUI's Python environment. It reads Ark `GetModelActivation` using the configured `access_key_id` and `secret_access_key`. To check only 2.6, add `--model doubao-seedance-2-6`. The generation API uses `api_key` separately. If it reports `ModelNotOpen`, check that both belong to the same account and allow time for a recent activation to propagate.
+
 ## Node Interfaces
+
+On Ark the text and frame nodes also expose `output_format` and `draft`. These controls follow the selected model. Existing workflows default to MP4 with Draft disabled.
 
 ### Text-to-Video
 
@@ -516,52 +530,56 @@ Inputs:
 - Optional `audio_1` through `audio_3` as ComfyUI `AUDIO`
 - Optional `audio_asset_uri_1` through `audio_asset_uri_3`
 
-### Seedance 2.5 Omni-to-Video
+### Omni-to-Video
 
-Ark-only node with a model dropdown for `doubao-seedance-2-5-260628` and `doubao-seedance-2-5-flash-261115`, using `output_format=mp4`. It supports only Seedance 2.5 omni-reference generation; use the existing dedicated nodes for text, first-frame, and first/last-frame generation.
+Search for `Omni-to-Video` and select the Ark model. The default remains Seedance 2.5. Saved graphs and API prompts keep the original class name `ComfyUI-Seedance 2.5 Omni-to-Video` for compatibility. Use the dedicated text or frame nodes for those modes.
 
-Flash supports 480p/720p and up to 10 image, 5 video, and 5 audio references. Resolution choices and available reference sockets follow the selected model; the backend also validates these limits. Existing connections are preserved when switching models, so disconnect excess references before running. Flash cost estimates remain unavailable until its token rates are configured.
+Connect at least one reference. Audio alone works. Image, video, audio and `asset://asset-...` inputs each grow a trailing socket up to the selected model's limit. The node resolves asset types with Ark `GetAsset`. Local files and assets share the counts in the model table. Switching to Flash preserves connected inputs, so disconnect any excess references before running. Total video duration and total audio duration each have a 30-second limit.
 
 Inputs:
 
-- `model` (Seedance 2.5 / Seedance 2.5 Flash)
+- `model` (Seedance 2.6 / Seedance 2.5 / Seedance 2.5 Flash)
 - `omni_reference_task_type`: `auto`, `reference`, `edit`, or `extend`
 - `prompt` (optional)
-- `resolution`: `480p`, `720p`, or `1080p`
+- `resolution` according to the model table
 - `duration`: `-1` or 4 through 30 seconds
 - `ratio`
 - `generate_audio`: `开启` by default or `关闭`
 - `watermark`: disabled by default
+- `output_format` (`mp4` or `mov`)
+- `draft` (off by default, available on Seedance 2.5 standard)
 - Dynamic `image_01` through `image_30` inputs
 - Dynamic `video_01` through `video_10` inputs
 - Dynamic `audio_01` through `audio_10` inputs
 - Dynamic `asset_01` through `asset_50` inputs for `asset://asset-...` strings
 
-Each input type keeps one empty trailing socket and adds another after it is connected. Disconnecting a socket compacts that type. Asset inputs query Ark `GetAsset` and use the returned `AssetType` to map the URI to `reference_image`, `reference_video`, or `reference_audio`; the URI itself is never guessed to be an image or video. Local and asset references share the same final 30-image, 10-video, and 10-audio limits. Audio-only reference generation is supported. `edit` requires a video, `ratio=adaptive`, and `duration=-1`; `extend` requires a video and `ratio=adaptive`.
+| Task | Settings and prompt |
+| --- | --- |
+| `auto` | Ark infers the task. `adaptive` and `-1` also work if Ark detects an edit or extension. |
+| `reference` | Generate a new video. Describe each reference's role, e.g. `参考@图片1的外形和@视频1的运镜`. |
+| `edit` | Supply a 4–30 second video. The node sets `ratio=adaptive` and `duration=-1`. Specify the change, e.g. `把@视频1的背景替换为雪山`. |
+| `extend` | Supply a video. The node sets `ratio=adaptive`. Specify the direction, e.g. `向后延长@视频1，镜头缓慢拉远`. |
 
-The completed task's actual token usage is used for the cost estimate. Seedance 2.5 rates vary by resolution and whether the request contains a video input: 480p/720p use 70 CNY per million tokens without video or 42 with video; 1080p uses 77 without video or 46 with video.
+Ark can still reject mismatched prompts after submission. See the [official task constraints](https://ark.volcengine.com/region:cn-beijing/docs/seedance-2-5-and-2-6#2.5_task_type_intro).
+
+The cost display uses the returned token count and [Ark public prices](https://ark.volcengine.com/region:cn-beijing/docs/model-pricing). Each pair below gives CNY per million tokens without / with video input. Actual charges depend on the account.
+
+| Model | 480p | 720p | 1080p | 4k |
+| --- | --- | --- | --- | --- |
+| Seedance 2.6 | — | 70 / 42 | 77 / 46 | 31 / 19 |
+| Seedance 2.5 | 70 / 42 | 70 / 42 | 77 / 46 | 31 / 19 |
+| Seedance 2.5 Flash | 46 / 28 | 46 / 28 | — | — |
+
+### Draft-to-Video
+
+1. Select Seedance 2.5 standard on the text, frame or Omni node. Enable `draft` to select 480p. Run once, review the preview and copy the Draft ID shown below the cost or returned through `video_id`.
+2. In a separate workflow, paste the ID into `Draft-to-Video.draft_task_id`. Choose `1080p` or `4k`, set the format and watermark, then connect `url` to `Preview Video`. Run only when ready to pay for the final video.
+
+Ark reuses the draft's prompt, references, timing, aspect ratio, audio and task type. The final request contains only the draft ID, model and output options. New draft IDs expire after 14 days. Each step is billed separately. The final estimate shows both prices because the ID alone does not identify whether the original input included video.
 
 ### Shared Outputs
 
-All generation nodes output:
-
-- `url`
-- `video_id`
-- `file_path`
-
-`Preview Video` inputs:
-
-- `video_url`
-- `filename_prefix`
-- `save_output`
-
-Notes:
-
-- Generation nodes return the remote result URL and leave `file_path` empty.
-- To preview the generated video inside ComfyUI, connect `url` to `ComfyUI-Seedance Preview Video`.
-- With `save_output=false`, the preview node plays the remote URL directly.
-- With `save_output=true`, it downloads the MP4 to ComfyUI output first, then previews the local file.
-- Saving is enabled by default. Files are stored as `Seedance_YYYYMMDD_HHMMSS_00001_.mp4`, so they sort in timeline order.
+Generation nodes return `url` and `video_id` and leave `file_path` empty. Connect `url` to `Preview Video.video_url` to download and preview the result. Its `file_path` points to the saved `.mp4` or `.mov` in ComfyUI output. The remote URL expires after 24 hours.
 
 ### Voice Clone V3 Train
 
@@ -592,6 +610,7 @@ Starter workflow JSON files live in [examples/](./examples):
 - [09_comfyui_seedance_voice_clone_tts_workflow.json](./examples/09_comfyui_seedance_voice_clone_tts_workflow.json)
 - [10_comfyui_seedance_25_omni_workflow.json](./examples/10_comfyui_seedance_25_omni_workflow.json)
 - [11_comfyui_seedance_25_asset_omni_workflow.json](./examples/11_comfyui_seedance_25_asset_omni_workflow.json)
+- [12_comfyui_seedance_26_omni_workflow.json](./examples/12_comfyui_seedance_26_omni_workflow.json)
 
 See [examples/README.md](./examples/README.md) for a quick description of each one.
 

@@ -170,6 +170,14 @@ class FakeVideoReference:
 
 
 class BackendConfigTests(unittest.TestCase):
+    def test_model_not_open_explains_ark_activation_delay(self):
+        error = client_module.VideoAPIError.from_response(httpx.Response(
+            404, json={"error": {"code": "ModelNotOpen", "message": "Model unavailable"}}
+        ))
+        with mock.patch.object(seedance_nodes, "_load_json_config", return_value={}), \
+             self.assertRaisesRegex(ValueError, r"ModelNotOpen.*activation.*API key.*minutes"):
+            seedance_nodes._raise_with_api_guidance(error)
+
     def test_api_guidance_preserves_billing_and_permission_reasons(self):
         for status, code, message in (
             (403, "insufficient_balance", "Insufficient balance"),
@@ -238,7 +246,7 @@ class BackendConfigTests(unittest.TestCase):
             client.close()
 
     def test_node_mapping_contains_all_generation_and_preview_nodes(self):
-        self.assertEqual(len(seedance_package.NODE_CLASS_MAPPINGS), 15)
+        self.assertEqual(len(seedance_package.NODE_CLASS_MAPPINGS), 16)
         self.assertIn("ComfyUI-Seedance Text-to-Video", seedance_package.NODE_CLASS_MAPPINGS)
         self.assertIn("ComfyUI-Seedance First-Frame-to-Video", seedance_package.NODE_CLASS_MAPPINGS)
         self.assertIn("ComfyUI-Seedance First-Last-Frame-to-Video", seedance_package.NODE_CLASS_MAPPINGS)
@@ -250,6 +258,9 @@ class BackendConfigTests(unittest.TestCase):
         self.assertIn("ComfyUI-Seedance Upload Image Asset", seedance_package.NODE_CLASS_MAPPINGS)
         self.assertIn("ComfyUI-Seedance Multimodal-to-Video", seedance_package.NODE_CLASS_MAPPINGS)
         self.assertIn("ComfyUI-Seedance 2.5 Omni-to-Video", seedance_package.NODE_CLASS_MAPPINGS)
+        self.assertEqual(seedance_package.NODE_DISPLAY_NAME_MAPPINGS["ComfyUI-Seedance 2.5 Omni-to-Video"],
+                         "ComfyUI-Seedance Omni-to-Video")
+        self.assertIn("ComfyUI-Seedance Draft-to-Video", seedance_package.NODE_CLASS_MAPPINGS)
         self.assertIn("ComfyUI-Seedance Preview Video", seedance_package.NODE_CLASS_MAPPINGS)
         self.assertIn("ComfyUI-Seedance Voice Clone V3 Train", seedance_package.NODE_CLASS_MAPPINGS)
         self.assertIn("ComfyUI-Seedance Voice Clone V3 Query", seedance_package.NODE_CLASS_MAPPINGS)
@@ -341,9 +352,19 @@ class BackendConfigTests(unittest.TestCase):
         self.assertEqual(video_api.DURATION_OPTIONS, ["-1"] + [str(value) for value in range(4, 16)])
         self.assertEqual(video_api.NODE_DURATION_OPTIONS, [str(value) for value in range(4, 16)])
 
-    def test_node_duration_dropdown_hides_auto_mode(self):
-        input_types = seedance_nodes.SeedanceTextNode.INPUT_TYPES()
-        self.assertEqual(input_types["required"]["duration"][0], [str(value) for value in range(4, 16)])
+    def test_ark_text_and_frame_nodes_advertise_full_duration_range(self):
+        for node in (seedance_nodes.SeedanceTextNode, seedance_nodes.SeedanceFirstFrameNode,
+                     seedance_nodes.SeedanceFirstLastFrameNode):
+            inputs = node.INPUT_TYPES()
+            self.assertEqual(inputs["required"]["duration"], (video_api.SEEDANCE_25_DURATION_OPTIONS, {"default": "5"}))
+            self.assertEqual(inputs["required"]["model"][0], video_api.ARK_MODEL_OPTIONS)
+            self.assertIn("doubao-seedance-2-6-261215", inputs["required"]["model"][0])
+            self.assertIn("draft", inputs["optional"])
+            self.assertIn("output_format", inputs["optional"])
+        for node in (seedance_nodes.SeedanceMultimodalNode, seedance_nodes.SeedanceAssetModelNode):
+            inputs = node.INPUT_TYPES()
+            self.assertEqual(inputs["required"]["model"][0], video_api.MODEL_OPTIONS)
+            self.assertEqual(inputs["required"]["duration"][0], video_api.NODE_DURATION_OPTIONS)
 
     def test_runtime_client_prefers_config_local_json(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -939,7 +960,7 @@ class BackendConfigTests(unittest.TestCase):
             ["reference_image", "reference_video", "reference_audio"],
         )
 
-    def test_seedance_25_omni_payload_supports_audio_only_and_forces_mp4(self):
+    def test_seedance_25_omni_payload_supports_audio_only_and_defaults_to_mp4(self):
         payload = video_api.build_seedance_25_omni_payload(
             "doubao-seedance-2-5-260628",
             "Follow the rhythm.",
@@ -1003,16 +1024,94 @@ class BackendConfigTests(unittest.TestCase):
                     model, "Reference.", "reference", resolution, "5", "adaptive", True, False, content[:1]
                 )
 
-    def test_seedance_25_omni_rejects_4k_and_too_many_images(self):
+    def test_seedance_25_omni_accepts_4k_and_rejects_too_many_images(self):
         images = [video_api.build_image_reference_payload(f"https://example.com/{index}.jpg") for index in range(31)]
-        with self.assertRaisesRegex(ValueError, "resolution must be one of"):
-            video_api.build_seedance_25_omni_payload(
-                "doubao-seedance-2-5-260628", "Reference.", "reference", "4k", "5", "adaptive", True, False, images[:1]
-            )
+        payload = video_api.build_seedance_25_omni_payload(
+            "doubao-seedance-2-5-260628", "Reference.", "reference", "4k", "5", "adaptive", True, False, images[:1]
+        )
+        self.assertEqual(payload["resolution"], "4k")
         with self.assertRaisesRegex(ValueError, "at most 30 image_url"):
             video_api.build_seedance_25_omni_payload(
                 "doubao-seedance-2-5-260628", "Reference.", "reference", "720p", "5", "adaptive", True, False, images
             )
+
+    def test_26_omni_reference_edit_and_extend(self):
+        model = "doubao-seedance-2-6-261215"
+        image = video_api.build_image_reference_payload("asset://asset-test")
+        video = video_api.build_video_reference_payload("https://example.com/video.mov")
+        audio = video_api.build_audio_reference_payload("https://example.com/audio.wav")
+
+        def build(content, mode="reference", resolution="4k", duration="30", ratio="adaptive", **options):
+            return video_api.build_seedance_25_omni_payload(
+                model, "", mode, resolution, duration, ratio, True, False, content, **options,
+            )
+
+        maximum = [image] * 30 + [video] * 10 + [audio] * 10
+        payload = build(maximum, output_format="mov", ratio="16:9")
+        self.assertEqual(payload["content"], maximum)
+        self.assertEqual(payload["model"], model)
+        self.assertEqual(payload["output_format"], "mov")
+        self.assertNotIn("draft", payload)
+        self.assertEqual(build([audio], "auto", "720p")["duration"], 30)
+        self.assertEqual(build([video], "edit", "1080p", "-1")["duration"], -1)
+        self.assertEqual(build([video], "extend")["ratio"], "adaptive")
+        for item in (image, video, audio):
+            with self.assertRaisesRegex(ValueError, "at most"):
+                build(maximum + [item])
+        for options in (dict(resolution="480p"), dict(duration="31"), dict(duration="3"),
+                        dict(mode="edit"), dict(mode="extend", ratio="16:9"), dict(draft=True),
+                        dict(output_format="mkv")):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                build([video], **options)
+        with self.assertRaisesRegex(ValueError, "requires at least one video"):
+            build([image], "extend")
+        with self.assertRaises(ValueError):
+            build([video_api.build_first_frame_payload("asset://asset-test")])
+
+    def test_modern_text_and_frame_constraints(self):
+        first = video_api.build_first_frame_payload("asset://asset-a")
+        last = video_api.build_last_frame_payload("asset://asset-b")
+        ref = video_api.build_video_reference_payload("asset://asset-v")
+        for model in ("doubao-seedance-2-6-261215", "doubao-seedance-2-5-260628", "doubao-seedance-2-5-flash-261115"):
+            with self.subTest(model=model):
+                text = video_api.build_generation_payload(model, "demo", "720p", "30", "9:16", output_format="mov")
+                self.assertEqual((text["duration"], text["output_format"]), (30, "mov"))
+                self.assertNotIn("omni_reference_task_type", text)
+                for content in ([first], [first, last]):
+                    payload = video_api.build_generation_payload(
+                        model, "", "720p", "-1", "adaptive", content=content, prompt_required=False,
+                    )
+                    self.assertEqual(payload["content"], content)
+                    with self.assertRaisesRegex(ValueError, "adaptive"):
+                        video_api.build_generation_payload(model, "demo", "720p", 5, "16:9", content=content)
+                for invalid in ([last], [first, ref], [first, first]):
+                    with self.assertRaises(ValueError):
+                        video_api.build_generation_payload(model, "demo", "720p", 5, "adaptive", content=invalid)
+                with self.assertRaises(ValueError):
+                    video_api.build_generation_payload(model, "demo", "720p", 5, "adaptive", provider="las")
+        for model, resolution in (("doubao-seedance-2-6-261215", "480p"), ("doubao-seedance-2-5-flash-261115", "4k")):
+            with self.assertRaisesRegex(ValueError, "resolution"):
+                video_api.build_generation_payload(model, "demo", resolution, 5, "adaptive")
+        for options in (dict(output_format="mov"), dict(draft=True)):
+            with self.assertRaises(ValueError):
+                video_api.build_generation_payload(video_api.FAST_MODEL, "demo", "720p", 5, "adaptive", **options)
+        self.assertNotIn("output_format", video_api.build_generation_payload(video_api.FAST_MODEL, "demo", "720p", 5, "adaptive"))
+
+    def test_draft_request_and_final_request_are_separate(self):
+        model = video_api.SEEDANCE_25_MODEL
+        draft = video_api.build_generation_payload(model, "demo", "480p", 5, "adaptive", draft=True)
+        self.assertIs(draft["draft"], True)
+        with self.assertRaisesRegex(ValueError, "480p"):
+            video_api.build_generation_payload(model, "demo", "720p", 5, "adaptive", draft=True)
+        with self.assertRaises(ValueError):
+            video_api.build_generation_payload(video_api.SEEDANCE_25_FLASH_MODEL, "demo", "480p", 5, "adaptive", draft=True)
+        for resolution in ("1080p", "4k"):
+            final = video_api.build_draft_video_payload(" cgt-test ", resolution, "mov", True)
+            self.assertEqual(final, {"model": model, "content": [{"type": "draft_task", "draft_task": {"id": "cgt-test"}}],
+                                     "resolution": resolution, "output_format": "mov", "watermark": True})
+        for args in ((" ", "4k"), ("id", "720p"), ("id", "1080p", "avi")):
+            with self.assertRaises(ValueError):
+                video_api.build_draft_video_payload(*args)
 
     def test_standard_model_allows_native_high_resolutions(self):
         for resolution in ["1080p", "4k"]:
@@ -1052,6 +1151,34 @@ class BackendConfigTests(unittest.TestCase):
                 "adaptive",
                 provider="las",
             )
+
+    def test_las_keeps_legacy_generation_options_and_rejects_ark_nodes_early(self):
+        with mock.patch.object(seedance_nodes, "_load_json_config", return_value={"api_provider": "las"}), \
+             mock.patch.object(seedance_nodes, "_runtime_client") as runtime:
+            for node in (seedance_nodes.SeedanceTextNode, seedance_nodes.SeedanceFirstFrameNode,
+                         seedance_nodes.SeedanceFirstLastFrameNode):
+                inputs = node.INPUT_TYPES()
+                self.assertEqual(inputs["required"]["model"][0], video_api.LAS_MODEL_OPTIONS)
+                self.assertEqual(inputs["required"]["duration"][0], video_api.NODE_DURATION_OPTIONS)
+                self.assertNotIn("output_format", inputs["optional"])
+                self.assertNotIn("draft", inputs["optional"])
+            with self.assertRaisesRegex(ValueError, "api_provider='ark'"):
+                seedance_nodes.SeedanceDraftToVideoNode().generate("cgt-1", "4k")
+            with self.assertRaisesRegex(ValueError, "api_provider='ark'"):
+                seedance_nodes.Seedance25OmniNode().generate(
+                    video_api.SEEDANCE_26_MODEL, "auto", "", "720p", "4", "adaptive", "开启", False,
+                )
+            runtime.assert_not_called()
+
+    def test_26_mixed_first_frame_rejected_before_upload(self):
+        with mock.patch.object(seedance_nodes, "_build_first_frame_content") as build:
+            for extra in (dict(reference_audio=object()), dict(reference_video=object()),
+                          dict(reference_audio_asset_uri="asset://asset-a"), dict(reference_video_asset_uri="asset://asset-v")):
+                with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "Omni-to-Video"):
+                    seedance_nodes.SeedanceFirstFrameNode().generate(
+                        video_api.SEEDANCE_26_MODEL, "", "720p", "4", "adaptive", True, False, image=object(), **extra,
+                    )
+            build.assert_not_called()
 
     def test_asset_uri_accepts_las_uppercase_asset_id(self):
         payload = video_api.build_asset_image_reference_payload("asset://Asset-2026-test")
@@ -1148,6 +1275,25 @@ class BackendConfigTests(unittest.TestCase):
                 seedance_nodes.PreviewVideoNode().run("url", "clip", True)
             self.assertEqual(len(list(Path(folder).iterdir())), 2)
 
+    def test_preview_keeps_quicktime_extension_on_signed_and_extensionless_urls(self):
+        for url, brand, suffix in (
+            ("https://example.com/clip?format=mp4", b"qt  ", ".mov"),
+            ("https://example.com/clip.MOV?expires=1", b"isom", ".mov"),
+            ("https://example.com/clip?file=foo.mov", b"isom", ".mp4"),
+        ):
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as folder, mock.patch.object(
+                seedance_nodes.folder_paths, "get_save_image_path", return_value=(folder, "clip", 1, "", None)
+            ), mock.patch.object(seedance_nodes, "_runtime_client") as runtime:
+                data = b"\x00\x00\x00\x14ftyp" + brand
+                client = runtime.return_value.__enter__.return_value
+                client.download_to_file.side_effect = lambda url, path: Path(path).write_bytes(data)
+                result = seedance_nodes.PreviewVideoNode().run(url, "clip", True)
+                saved = Path(result["result"][0])
+                self.assertEqual(saved.suffix, suffix)
+                self.assertTrue(result["ui"]["video_url"][0].endswith(suffix))
+                self.assertEqual(saved.read_bytes(), data)
+                self.assertEqual(list(Path(folder).iterdir()), [saved])
+
     def test_wait_for_video_completion_polls_until_completed(self):
         client = FakeVideoClient(
             [
@@ -1199,6 +1345,50 @@ class BackendConfigTests(unittest.TestCase):
                 )
                 self.assertEqual(estimate["unit_rate_cny_per_million"], expected_rate)
                 self.assertAlmostEqual(estimate["estimated_cost_cny"], expected_cost)
+
+    def test_ark_cost_uses_current_model_and_result_resolution(self):
+        for model, resolution, without_video, with_video in (
+            (video_api.SEEDANCE_26_MODEL, "720p", 70, 42),
+            (video_api.SEEDANCE_26_MODEL, "1080p", 77, 46),
+            (video_api.SEEDANCE_26_MODEL, "4k", 31, 19),
+            (video_api.SEEDANCE_25_MODEL, "4k", 31, 19),
+            (video_api.SEEDANCE_25_FLASH_MODEL, "480p", 46, 28),
+            (video_api.SEEDANCE_25_FLASH_MODEL, "720p", 46, 28),
+            (video_api.STANDARD_MODEL, "4k", 26, 16),
+        ):
+            task = {"resolution": resolution, "usage": {"total_tokens": 1000000}}
+            for has_video, rate in ((True, with_video), (False, without_video)):
+                with self.subTest(model=model, resolution=resolution, has_video=has_video):
+                    result = video_api.estimate_ark_video_cost(model, task, has_video, resolution="720p")
+                    self.assertEqual(result["estimated_cost_cny"], rate)
+
+    def test_draft_node_shows_id_then_only_sends_final_options(self):
+        client = FakeVideoClient([
+            {"id": "cgt-draft"},
+            {"status": "succeeded", "draft": True, "content": {"video_url": "https://example.com/preview.mov"},
+             "usage": {"total_tokens": 38830}},
+            {"id": "cgt-final"},
+            {"status": "succeeded", "draft": False, "content": {"video_url": "https://example.com/final.mp4"},
+             "usage": {"total_tokens": 100000}},
+        ])
+        with mock.patch.object(seedance_nodes, "_load_json_config", return_value={}), \
+             mock.patch.object(seedance_nodes, "_create_runtime_client", return_value=client), mock.patch("builtins.print"):
+            draft = seedance_nodes.SeedanceTextNode().generate(
+                video_api.SEEDANCE_25_MODEL, "demo", "480p", "4", "16:9", True, False, output_format="mov", draft=True,
+            )
+            self.assertEqual(len(client.calls), 2)
+            self.assertTrue(client.calls[0][2]["json"]["draft"])
+            self.assertIn("Draft ID: cgt-draft", draft["ui"]["seedance_cost"][0])
+            final = seedance_nodes.SeedanceDraftToVideoNode().generate(draft["result"][1], "4k", "mp4", True)
+        self.assertEqual(client.calls[2][2]["json"], {
+            "model": video_api.SEEDANCE_25_MODEL, "content": [{"type": "draft_task", "draft_task": {"id": "cgt-draft"}}],
+            "resolution": "4k", "output_format": "mp4", "watermark": True,
+        })
+        self.assertEqual(final["result"], ("https://example.com/final.mp4", "cgt-final", ""))
+        summary = final["ui"]["seedance_cost"][0]
+        self.assertIn("¥1.9000", summary)
+        self.assertIn("¥3.1000", summary)
+        self.assertNotIn("Draft ID", summary)
 
     def test_video_usage_falls_back_to_completion_tokens(self):
         self.assertEqual(
@@ -1852,11 +2042,13 @@ class BackendConfigTests(unittest.TestCase):
         required = input_types["required"]
         optional = input_types["optional"]
         self.assertEqual(required["model"], (
-            ["doubao-seedance-2-5-260628", "doubao-seedance-2-5-flash-261115"],
+            ["doubao-seedance-2-5-260628", "doubao-seedance-2-5-flash-261115", "doubao-seedance-2-6-261215"],
             {"default": "doubao-seedance-2-5-260628"},
         ))
         self.assertEqual(required["generate_audio"], (["开启", "关闭"], {"default": "开启"}))
         self.assertEqual(required["watermark"], ("BOOLEAN", {"default": False}))
+        self.assertEqual(optional["output_format"][0], ["mp4", "mov"])
+        self.assertEqual(optional["draft"][1]["default"], False)
         self.assertEqual(optional["image_01"], ("IMAGE", {"lazy": True}))
         self.assertEqual(optional["image_30"], ("IMAGE", {"lazy": True}))
         self.assertEqual(optional["video_10"], ("VIDEO",))
