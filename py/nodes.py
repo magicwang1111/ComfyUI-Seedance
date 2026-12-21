@@ -623,6 +623,16 @@ def _build_local_media_view_url(filename, subfolder, folder_type):
     return "/api/view?" + "&".join(query)
 
 
+def _archive_reference(source):
+    try:
+        from server import PromptServer
+    except ImportError:
+        return
+    save = getattr(getattr(PromptServer, 'instance', None), 'account_manager_reference', None)
+    if save is not None:
+        save(source)
+
+
 def _workflow_hook():
     """Account Manager's submit/collect hook, when the queue owner installed it.
 
@@ -1063,6 +1073,7 @@ def _tensor_to_pil_image(image):
 def _upload_image_reference(image):
     if isinstance(image, ImageFile):
         with image.upload_path() as path:
+            _archive_reference(path)
             return file_to_data_url(path, max_size_bytes=IMAGE_DATA_URL_MAX_SIZE_BYTES)
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
         temp_path = handle.name
@@ -1070,6 +1081,7 @@ def _upload_image_reference(image):
     try:
         pil_image = _tensor_to_pil_image(image)
         pil_image.save(temp_path, format="PNG")
+        _archive_reference(temp_path)
         return file_to_data_url(temp_path, "image/png", max_size_bytes=IMAGE_DATA_URL_MAX_SIZE_BYTES)
     finally:
         if os.path.exists(temp_path):
@@ -1079,6 +1091,7 @@ def _upload_image_reference(image):
 def _upload_image_for_asset(image):
     if isinstance(image, ImageFile):
         with image.upload_path() as path:
+            _archive_reference(path)
             return upload_file_to_public_url(
                 path, timeout=_create_upload_timeout(), public_upload_config=_create_public_upload_config(),
             )
@@ -1088,6 +1101,7 @@ def _upload_image_for_asset(image):
     try:
         pil_image = _tensor_to_pil_image(image)
         pil_image.save(temp_path, format="PNG")
+        _archive_reference(temp_path)
         return upload_file_to_public_url(
             temp_path,
             timeout=_create_upload_timeout(),
@@ -1107,6 +1121,7 @@ def _upload_video_file(video):
 
     try:
         video.save_to(temp_path)
+        _archive_reference(temp_path)
         return upload_file_to_public_url(
             temp_path,
             timeout=_create_upload_timeout(),
@@ -1447,6 +1462,8 @@ def _build_asset_model_content(
 def _resolve_asset_source_url(asset_type, source_url, image=None, video=None, audio=None):
     source_url = str(source_url or "").strip()
     if source_url:
+        if asset_type in ('Image', 'Video') and source_url.startswith(('https://', 'http://')):
+            _archive_reference(source_url)
         return source_url
 
     normalized_type = str(asset_type or "Image").strip()
@@ -1679,6 +1696,9 @@ def _collect_seedance_25_reference_content(dynamic_inputs):
                         f"Seedance Omni asset {normalized_uri} has unsupported AssetType: "
                         f"{asset_info.get('AssetType') or 'missing'}."
                     )
+                url = str(asset_info.get('URL') or '').strip()
+                if asset_type in ('image', 'video') and url.startswith(('https://', 'http://')):
+                    _archive_reference(url)
                 content.append(builder(normalized_uri))
 
     if not content:
