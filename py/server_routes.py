@@ -1,7 +1,8 @@
+import json
 import logging
 
 from .api import AssetAPIError
-from .asset_bypass import filter_bypassed_assets
+from .asset_bypass import asset_errors, filter_bypassed_assets
 from .nodes import _asset_client, _create_asset_project_name, _load_json_config, _resolve_api_provider
 from .validation_sessions import ValidationSessionStore, build_callback_url
 
@@ -154,8 +155,49 @@ def register_server_routes(prompt_server_cls=None, session_store=None):
             response["query_error"] = query_error
         return web.json_response(response)
 
+    if hasattr(prompt_server, "app"):
+        prompt_server.app.middlewares.append(web.middleware(validate_asset_request))
     if hasattr(prompt_server, "add_on_prompt_handler"):
         prompt_server.add_on_prompt_handler(filter_bypassed_assets)
         logging.info("[Seedance] Asset bypass handler registered")
     _ROUTES_REGISTERED = True
     return True
+
+
+async def validate_asset_request(request, handler):
+    # A prompt handler cannot reject a submission. ComfyUI also queues other
+    # valid outputs on node validation errors, including paid upstream work.
+    if request.method != "POST" or request.path not in ("/prompt", "/api/prompt"):
+        return await handler(request)
+    body = await request.read()  # aiohttp caches the bytes for post_prompt
+    if b"ComfyUI-Seedance" not in body:
+        return await handler(request)
+
+    from aiohttp import web
+    from nodes import NODE_CLASS_MAPPINGS
+
+    try:
+        data = json.loads(body)
+        errors = asset_errors(data, NODE_CLASS_MAPPINGS)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        # Leave malformed requests to the standard prompt validator.
+        return await handler(request)
+    if not errors:
+        return await handler(request)
+
+    node_errors = {}
+    messages = []
+    for uid, (ports, reason) in errors.items():
+        message = f"Seedance 节点 #{uid} 的 {', '.join(ports)} {reason}"
+        messages.append(message)
+        node_errors[uid] = {
+            "class_type": data["prompt"][uid]["class_type"],
+            "dependent_outputs": [],
+            "errors": [
+                {"type": "invalid_seedance_asset", "message": reason, "details": port,
+                 "extra_info": {"input_name": port}} for port in ports
+            ],
+        }
+    error = {"type": "invalid_seedance_asset", "message": "\n".join(messages),
+             "details": "", "extra_info": {}}
+    return web.json_response({"error": error, "node_errors": node_errors}, status=400)

@@ -87,3 +87,81 @@ class BypassTests(unittest.TestCase):
                       lambda: nodes._collect_seedance_25_reference_content({})]:
             with self.assertRaises(ValueError):
                 build()
+
+
+class AssetPreflightTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from types import SimpleNamespace
+
+        self.queued = []
+
+        async def queue(request):
+            data = await request.json()
+            self.queued.append(filter_bypassed_assets(data))
+            return web.json_response({})
+
+        app = web.Application()
+        server = SimpleNamespace(instance=SimpleNamespace(app=app, routes=web.RouteTableDef()))
+        with mock.patch.object(server_routes, '_ROUTES_REGISTERED', False):
+            server_routes.register_server_routes(server)
+        for path in ('/prompt', '/api/prompt'):
+            app.router.add_post(path, queue)
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+        self.registry = SimpleNamespace(NODE_CLASS_MAPPINGS=NODE_CLASS_MAPPINGS)
+
+    async def post(self, data, status, path='/prompt'):
+        with mock.patch.dict(sys.modules, {'nodes': self.registry}):
+            response = await self.client.post(path, json=data)
+        self.assertEqual(response.status, status, await response.text())
+        return await response.json()
+
+    async def test_group_links_block_whole_queue(self):
+        data = fixture('2.5 Omni-to-Video', 'asset_07')
+        data['extra_data']['extra_pnginfo']['workflow']['links'][1][1] = 1
+        data['prompt']['3']['inputs']['asset_08'] = ['1', 0]
+        data['prompt']['4'] = {'class_type': 'ComfyUI-Seedance Text-to-Video', 'inputs': {}}
+        for path in ('/prompt', '/api/prompt'):
+            result = await self.post(data, 400, path)
+            for part in ('#3', 'asset_07', 'asset_08', 'group_id', 'asset_uri'):
+                self.assertIn(part, result['error']['message'])
+            self.assertEqual(len(result['node_errors']['3']['errors']), 2)
+        self.assertFalse(self.queued)
+        data['partial_execution_targets'] = ['4']
+        await self.post(data, 200)
+
+    async def test_verified_bypass_and_api_literals(self):
+        data = fixture('2.5 Omni-to-Video', 'asset_07')
+        await self.post(data, 200)
+        self.assertNotIn('asset_07', self.queued[-1]['prompt']['3']['inputs'])
+        del data['extra_data']
+        await self.post(data, 400)
+        inputs = data['prompt']['3']['inputs']
+        inputs['asset_07'] = 'group-123'
+        await self.post(data, 400)
+        inputs['asset_07'] = 'asset://asset-123'
+        await self.post(data, 200)
+        del inputs['asset_07']
+        await self.post(data, 200)
+
+    async def test_missing_media_and_valid_sources(self):
+        data = fixture('2.5 Omni-to-Video', 'asset_01')
+        del data['extra_data']
+        prompt = data['prompt']
+        prompt['3']['inputs']['asset_01'] = ['2', 0]
+        for media in ('Image', 'Video', 'Audio'):
+            inputs = {'asset_type': media, 'source_url': ' ', 'group_id': ['1', 0]}
+            prompt['2'] = {'class_type': 'ComfyUI-Seedance Upload Asset', 'inputs': inputs}
+            result = await self.post(data, 400)
+            self.assertIn('2', result['node_errors'])
+            inputs[media.lower()] = ['5', 0]
+            await self.post(data, 200)
+            del inputs[media.lower()]
+            for source in ('https://example.org/media', ['6', 0]):
+                inputs['source_url'] = source
+                await self.post(data, 200)
+        prompt['3']['inputs']['asset_01'] = ['2', 1]
+        await self.post(data, 400)
