@@ -1,4 +1,7 @@
+import logging
+
 from .api import AssetAPIError
+from .asset_bypass import filter_bypassed_assets
 from .nodes import _asset_client, _create_asset_project_name, _load_json_config, _resolve_api_provider
 from .validation_sessions import ValidationSessionStore, build_callback_url
 
@@ -151,5 +154,8 @@ def register_server_routes(prompt_server_cls=None, session_store=None):
             response["query_error"] = query_error
         return web.json_response(response)
 
+    if hasattr(prompt_server, "add_on_prompt_handler"):
+        prompt_server.add_on_prompt_handler(filter_bypassed_assets)
+        logging.info("[Seedance] Asset bypass handler registered")
     _ROUTES_REGISTERED = True
     return True
