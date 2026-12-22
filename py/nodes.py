@@ -84,6 +84,9 @@ DEFAULT_POLL_INTERVAL = 15.0
 DEFAULT_REQUEST_TIMEOUT = 60
 DEFAULT_UPLOAD_TIMEOUT_SECONDS = DEFAULT_UPLOAD_TIMEOUT
 DEFAULT_ASSET_PROJECT_NAME = "default"
+DEFAULT_ASSET_GROUP_NAME = "virtual_person_group"
+DEFAULT_ASSET_GROUP_PROJECT = "ailookora"
+DEFAULT_ASSET_GROUP_DESCRIPTION = "AIGC virtual person references"
 LANGUAGE_OPTIONS = {
     "cn": 0,
     "en": 1,
@@ -987,9 +990,9 @@ def _asset_model_inputs():
 def _create_asset_group_inputs():
     return {
         "required": {
-            "name": ("STRING", {"default": "seedance_asset_group"}),
-            "description": ("STRING", {"default": "", "multiline": True}),
-            "project_name": ("STRING", {"default": DEFAULT_ASSET_PROJECT_NAME}),
+            "name": ("STRING", {"default": DEFAULT_ASSET_GROUP_NAME}),
+            "description": ("STRING", {"default": DEFAULT_ASSET_GROUP_DESCRIPTION, "multiline": True}),
+            "project_name": ("STRING", {"default": DEFAULT_ASSET_GROUP_PROJECT}),
             "group_type": ("STRING", {"default": DEFAULT_ASSET_GROUP_TYPE}),
         }
     }
@@ -1778,7 +1781,13 @@ class SeedanceCreateAssetGroupNode:
     def INPUT_TYPES(cls):
         return _create_asset_group_inputs()
 
-    def create(self, name, description="", project_name=DEFAULT_ASSET_PROJECT_NAME, group_type=DEFAULT_ASSET_GROUP_TYPE):
+    def create(
+        self,
+        name=DEFAULT_ASSET_GROUP_NAME,
+        description=DEFAULT_ASSET_GROUP_DESCRIPTION,
+        project_name=DEFAULT_ASSET_GROUP_PROJECT,
+        group_type=DEFAULT_ASSET_GROUP_TYPE,
+    ):
         return _build_asset_group_result(
             name=name,
             description=description,

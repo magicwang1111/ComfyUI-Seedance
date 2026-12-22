@@ -1719,6 +1719,20 @@ class BackendConfigTests(unittest.TestCase):
         self.assertEqual(input_types["optional"]["reference_audio"], ("AUDIO",))
         self.assertEqual(input_types["optional"]["outfit_asset_uri"][0], "STRING")
 
+    def test_create_asset_group_defaults(self):
+        node = seedance_nodes.SeedanceCreateAssetGroupNode()
+        expected = {
+            "name": "virtual_person_group",
+            "project_name": "ailookora",
+            "group_type": "AIGC",
+            "description": "AIGC virtual person references",
+        }
+        inputs = node.INPUT_TYPES()["required"]
+        self.assertEqual({key: spec[1]["default"] for key, spec in inputs.items()}, expected)
+        with mock.patch.object(seedance_nodes, "_build_asset_group_result") as create_group:
+            node.create()
+        create_group.assert_called_once_with(**expected)
+
     def test_create_asset_group_node_returns_group_metadata(self):
         fake_client = FakeAssetClient("ak", "sk")
 
